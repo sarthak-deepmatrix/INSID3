@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import torch
@@ -157,10 +158,11 @@ def main(args: argparse.Namespace):
     print(f"Saved run config -> {config_path}")
 
     # ──────── Inference ────────
-    with torch.no_grad():
-        for target_path in target_paths:
-            print(f"Loading target image: {target_path}")
-            target_image = load_image(target_path)
+    # Prefetch target images with a thread pool so disk I/O overlaps with GPU inference.
+    num_workers = max(1, args.num_workers)
+    with torch.no_grad(), ThreadPoolExecutor(max_workers=num_workers) as executor:
+        for target_path, target_image in zip(target_paths, executor.map(load_image, target_paths)):
+            print(f"Loaded target image: {target_path}")
 
             # set_reference()/set_target() must be called before each segment()
             # call, since segment() resets the model's internal state.
