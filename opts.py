@@ -66,13 +66,13 @@ def get_args_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--bg-beta",
-        default=1.0,
+        default=0.30,
         type=float,
         help="[contrastive] Background penalty weight in sim_final = sim_pos - beta*sim_bg",
     )
     parser.add_argument(
         "--bg-gamma",
-        default=0.0,
+        default=0.45,
         type=float,
         help="[contrastive] Candidate threshold: sim_final > gamma",
     )
