@@ -35,6 +35,10 @@ def build_insid3(
     mask_refiner: str = "bilinear",
     resize_to_orig_size: bool = True,
     device: str = "cuda",
+    candidate_method: str = "vote",
+    bg_beta: float = 0.30,
+    bg_gamma: float = 0.45,
+    bg_top_k: int = 10,
 ):
     encoder = _build_encoder(model_size)
     model = INSID3(
@@ -46,6 +50,10 @@ def build_insid3(
         mask_refiner=mask_refiner,
         resize_to_orig_size=resize_to_orig_size,
         device=device,
+        candidate_method=candidate_method,
+        bg_beta=bg_beta,
+        bg_gamma=bg_gamma,
+        bg_top_k=bg_top_k,
     )
     for param in model.parameters():
         param.requires_grad = False
@@ -62,4 +70,8 @@ def build_insid3_from_args(args):
         mask_refiner='crf' if getattr(args, 'crf_mask_refinement', False) else 'bilinear',
         resize_to_orig_size=False,
         device=args.device,
+        candidate_method=getattr(args, 'candidate_method', 'vote'),
+        bg_beta=args.bg_beta,
+        bg_gamma=args.bg_gamma,
+        bg_top_k=args.bg_top_k,
     )

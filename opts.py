@@ -57,6 +57,31 @@ def get_args_parser() -> argparse.ArgumentParser:
         type=float,
         help="Cluster aggregation threshold",
     )
+    parser.add_argument(
+        "--candidate-method",
+        default="vote",
+        choices=["vote", "contrastive"],
+        help="Candidate-patch localization strategy: 'vote' (default, majority-vote NN "
+             "over reference images) or 'contrastive' (soft sim_pos - beta*sim_bg thresholding).",
+    )
+    parser.add_argument(
+        "--bg-beta",
+        default=1.0,
+        type=float,
+        help="[contrastive] Background penalty weight in sim_final = sim_pos - beta*sim_bg",
+    )
+    parser.add_argument(
+        "--bg-gamma",
+        default=0.0,
+        type=float,
+        help="[contrastive] Candidate threshold: sim_final > gamma",
+    )
+    parser.add_argument(
+        "--bg-top-k",
+        default=10,
+        type=int,
+        help="[contrastive] Number of nearest background patches averaged for sim_bg",
+    )
 
     # Dataset
     parser.add_argument(

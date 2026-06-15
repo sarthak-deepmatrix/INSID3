@@ -28,6 +28,10 @@ class INSID3(nn.Module):
         mask_refiner: str = "bilinear",
         resize_to_orig_size: bool = True,
         device: str = "cuda",
+        candidate_method: str = "vote",
+        bg_beta: float = 0.30,
+        bg_gamma: float = 0.45,
+        bg_top_k: int = 10,
     ):
         super().__init__()
         self.encoder = encoder
@@ -38,6 +42,12 @@ class INSID3(nn.Module):
         self.merge_threshold = merge_threshold
         self.mask_refiner = mask_refiner
         self.resize_to_orig_size = resize_to_orig_size
+        if candidate_method not in ("vote", "contrastive"):
+            raise ValueError(f"candidate_method must be 'vote' or 'contrastive', got {candidate_method!r}")
+        self.candidate_method = candidate_method
+        self.bg_beta = bg_beta
+        self.bg_gamma = bg_gamma
+        self.bg_top_k = bg_top_k
 
         self.positional_basis = self._build_positional_basis(self.device)
 
@@ -153,15 +163,20 @@ class INSID3(nn.Module):
         ).unsqueeze(1)
 
         # Candidate localization (forward + backward matching)
-        # Compute similarity maps between each reference and the target (debiased space)
-        sim_maps = []
-        for m in range(S):
-            feat_ref_m = feat_refs_deb[:, m]
-            sim_m = torch.einsum('bchw,bcxy->bhwxy', feat_ref_m, feat_tgt_deb)
-            sim_maps.append(sim_m)
-        candidate_mask = self._locate_candidates(
-            sim_maps, ref_masks, feat_tgt_deb, ref_prototype, h, w
-        )
+        if self.candidate_method == "contrastive":
+            candidate_mask = self._locate_candidates_contrastive(
+                feat_refs_deb, ref_masks, feat_tgt_deb, ref_prototype, h, w
+            )
+        else:
+            # Compute similarity maps between each reference and the target (debiased space)
+            sim_maps = []
+            for m in range(S):
+                feat_ref_m = feat_refs_deb[:, m]
+                sim_m = torch.einsum('bchw,bcxy->bhwxy', feat_ref_m, feat_tgt_deb)
+                sim_maps.append(sim_m)
+            candidate_mask = self._locate_candidates_vote(
+                sim_maps, ref_masks, feat_tgt_deb, ref_prototype, h, w
+            )
         if candidate_mask.sum() == 0:
             return self._finalize_mask(candidate_mask, tgt_image)
 
@@ -262,7 +277,7 @@ class INSID3(nn.Module):
 
     # ──────── Candidate localization ────────
 
-    def _locate_candidates(
+    def _locate_candidates_vote(
         self,
         sim_maps: list,
         ref_masks: torch.Tensor,
@@ -298,6 +313,44 @@ class INSID3(nn.Module):
         backward_mask = votes >= majority_thresh
 
         return forward_mask & backward_mask
+
+    def _locate_candidates_contrastive(
+        self,
+        feat_refs_deb: torch.Tensor,
+        ref_masks: torch.Tensor,
+        feat_tgt_deb: torch.Tensor,
+        ref_prototype: torch.Tensor,
+        h: int,
+        w: int,
+    ) -> torch.Tensor:
+        """Find candidate target patches via soft contrastive thresholding.
+
+        sim_final = sim_pos - bg_beta * sim_bg, thresholded at bg_gamma, where
+        sim_bg is the mean similarity to the top-K nearest patches gathered
+        from empty-mask (negative) reference images.
+        """
+        sim_pos = torch.einsum('bchw,cd->bhw', feat_tgt_deb, ref_prototype).squeeze(0)  # (h, w)
+
+        # Background bank: all patches from empty-mask references
+        S = feat_refs_deb.shape[1]
+        bg_feats = [
+            feat_refs_deb[0, m].reshape(feat_refs_deb.shape[2], -1).T  # (Hs*Ws, C)
+            for m in range(S) if ref_masks[m].max() == 0
+        ]
+
+        if bg_feats:
+            bg_bank = torch.cat(bg_feats, dim=0)  # (N_bg, C)
+            tgt_flat = feat_tgt_deb[0].reshape(feat_tgt_deb.shape[1], -1).T  # (h*w, C)
+            k = min(self.bg_top_k, bg_bank.shape[0])
+            sim_bg = (tgt_flat @ bg_bank.T).topk(k, dim=1).values.mean(dim=1).reshape(h, w)
+        else:
+            sim_bg = torch.zeros_like(sim_pos)
+
+        sim_final = sim_pos - self.bg_beta * sim_bg
+        candidate_mask = sim_final > self.bg_gamma
+        if candidate_mask.sum() == 0:
+            candidate_mask = sim_final > float(torch.quantile(sim_final, 0.9))
+        return candidate_mask
 
     # ──────── Seed selection and cluster aggregation ────────
 
