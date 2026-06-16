@@ -93,6 +93,33 @@ def save_segmentation_results(pred_mask, target_image, output_dir: str, name: st
     print(f"Saved overlay -> {os.path.join(nested_dir, 'segmentation_overlay.png')}")
 
 
+def iter_predictions(
+    model,
+    ref_pairs: list[tuple[str, str]],
+    target_paths: list[str],
+    num_workers: int = 0,
+):
+    """Yield (target_path, target_image, pred_mask) for each target image.
+
+    ref_pairs: list of (image_path, mask_path) strings
+    pred_mask: float32 CPU tensor (H, W) in [0, 1]
+
+    set_reference()/set_target() must be called before each segment() call
+    since segment() resets the model's internal state — so references are
+    re-set for every target.
+    """
+    references = [(load_image(p), load_mask(m)) for p, m in ref_pairs]
+    with torch.no_grad(), ThreadPoolExecutor(max_workers=max(1, num_workers)) as executor:
+        for target_path, target_image in zip(
+            target_paths, executor.map(load_image, target_paths)
+        ):
+            for ref_image, ref_mask in references:
+                model.set_reference(ref_image, ref_mask)
+            model.set_target(target_image)
+            pred_mask = model.segment()
+            yield target_path, target_image, pred_mask
+
+
 def main(args: argparse.Namespace):
     print(args)
 
@@ -144,9 +171,6 @@ def main(args: argparse.Namespace):
     print(f'Parameters: {sum(p.numel() for p in model.parameters()):,}')
     print('Start inference')
 
-    # ──────── Load references (shared across all targets) ────────
-    references = [(load_image(img_path), load_mask(mask_path)) for img_path, mask_path in ref_pairs]
-
     ref_label = Path(args.ref_images_dir).name if using_ref_dirs else Path(args.ref_image).stem
     run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -158,24 +182,14 @@ def main(args: argparse.Namespace):
     print(f"Saved run config -> {config_path}")
 
     # ──────── Inference ────────
-    # Prefetch target images with a thread pool so disk I/O overlaps with GPU inference.
-    num_workers = max(1, args.num_workers)
-    with torch.no_grad(), ThreadPoolExecutor(max_workers=num_workers) as executor:
-        for target_path, target_image in zip(target_paths, executor.map(load_image, target_paths)):
-            print(f"Loaded target image: {target_path}")
-
-            # set_reference()/set_target() must be called before each segment()
-            # call, since segment() resets the model's internal state.
-            for ref_image, ref_mask in references:
-                model.set_reference(ref_image, ref_mask)
-            model.set_target(target_image)
-
-            pred_mask = model.segment()
-
-            name = f'{ref_label}_{run_timestamp}'
-            if using_target_dir:
-                name = f'{ref_label}_{Path(target_path).stem}_{run_timestamp}'
-            save_segmentation_results(pred_mask, target_image, args.output_dir, name=name)
+    for target_path, target_image, pred_mask in iter_predictions(
+        model, ref_pairs, target_paths, args.num_workers
+    ):
+        print(f"Loaded target image: {target_path}")
+        name = f'{ref_label}_{run_timestamp}'
+        if using_target_dir:
+            name = f'{ref_label}_{Path(target_path).stem}_{run_timestamp}'
+        save_segmentation_results(pred_mask, target_image, args.output_dir, name=name)
 
     print(f"\n✓ Segmentation complete. Results saved to {args.output_dir}")
 
