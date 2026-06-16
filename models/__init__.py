@@ -18,11 +18,20 @@ _WEIGHTS = {
 
 
 def _build_encoder(model_size: str = "large"):
-    return torch.hub.load(
-        "facebookresearch/dinov3",
-        _HUB_NAMES[model_size],
-        weights=_WEIGHTS[model_size],
-    )
+    import functools
+    # PyTorch 2.6 changed weights_only default to True; the dinov3 hub
+    # calls load_state_dict_from_url without weights_only=False, so patch
+    # torch.load temporarily for the duration of the hub load.
+    _orig = torch.load
+    torch.load = functools.partial(_orig, weights_only=False)
+    try:
+        return torch.hub.load(
+            "facebookresearch/dinov3",
+            _HUB_NAMES[model_size],
+            weights=_WEIGHTS[model_size],
+        )
+    finally:
+        torch.load = _orig
 
 
 def build_insid3(
