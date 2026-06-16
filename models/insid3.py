@@ -331,12 +331,23 @@ class INSID3(nn.Module):
         """
         sim_pos = torch.einsum('bchw,cd->bhw', feat_tgt_deb, ref_prototype).squeeze(0)  # (h, w)
 
-        # Background bank: all patches from empty-mask references
+        # Background bank: patches from background regions of all references.
+        # Empty-mask refs contribute all their patches; positive refs contribute
+        # only their mask==0 (background) patches. This ensures sim_bg is
+        # non-zero even when no dedicated empty-mask references are provided.
         S = feat_refs_deb.shape[1]
-        bg_feats = [
-            feat_refs_deb[0, m].reshape(feat_refs_deb.shape[2], -1).T  # (Hs*Ws, C)
-            for m in range(S) if ref_masks[m].max() == 0
-        ]
+        C_feat = feat_refs_deb.shape[2]
+        bg_feats = []
+        for m in range(S):
+            feat_m = feat_refs_deb[0, m]  # (C, Hs, Ws)
+            Hs, Ws = feat_m.shape[1], feat_m.shape[2]
+            if ref_masks[m].max() == 0:
+                bg_feats.append(feat_m.reshape(C_feat, -1).T)  # (Hs*Ws, C)
+            else:
+                fg_mask_m = downsample_mask(ref_masks[m:m+1], Hs, Ws)  # (Hs, Ws) bool
+                bg_patches = feat_m[:, ~fg_mask_m]  # (C, N_bg_m)
+                if bg_patches.shape[1] > 0:
+                    bg_feats.append(bg_patches.T)  # (N_bg_m, C)
 
         if bg_feats:
             bg_bank = torch.cat(bg_feats, dim=0)  # (N_bg, C)
