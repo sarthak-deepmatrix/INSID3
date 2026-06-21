@@ -120,6 +120,32 @@ def iter_predictions(
             yield target_path, target_image, pred_mask
 
 
+def iter_prediction_batches(
+    model,
+    ref_pairs: list[tuple[str, str]],
+    target_paths: list[str],
+    batch_size: int = 8,
+    num_workers: int = 0,
+):
+    """Yield (paths, images, masks) one batch at a time.
+
+    Like iter_predictions, but reuses a single reference encoding and batches the
+    encoder forward over `batch_size` targets (via model.segment_batch). References
+    are re-set per batch since segment_batch resets model state. Yielding per batch
+    lets the caller time the whole batch's GPU work in one place.
+    """
+    references = [(load_image(p), load_mask(m)) for p, m in ref_pairs]
+    bs = max(1, batch_size)
+    with torch.no_grad(), ThreadPoolExecutor(max_workers=max(1, num_workers)) as executor:
+        for start in range(0, len(target_paths), bs):
+            chunk_paths = target_paths[start:start + bs]
+            chunk_imgs = list(executor.map(load_image, chunk_paths))
+            for ref_image, ref_mask in references:
+                model.set_reference(ref_image, ref_mask)
+            masks = model.segment_batch(chunk_imgs, batch_size=bs)
+            yield chunk_paths, chunk_imgs, masks
+
+
 def main(args: argparse.Namespace):
     print(args)
 

@@ -104,10 +104,53 @@ class INSID3(nn.Module):
         if self._ref_images is None or self._ref_masks is None or self._tgt_image is None:
             raise RuntimeError('segment() requires reference image(s), reference mask(s), and a target image.')
         pred = self.predict_mask(self._ref_images, self._ref_masks, self._tgt_image)
-        
+
         self.reset_state()
         return pred
-    
+
+    @torch.no_grad()
+    def segment_batch(self, targets: list, batch_size: int = 8) -> list:
+        """Segment many targets, reusing one reference encoding and batching the encoder.
+
+        References must already be set via set_reference(). Versus calling segment() per
+        tile, this (a) encodes the references ONCE instead of re-encoding them for every
+        target and (b) runs the encoder over `batch_size` target tiles per forward — both
+        large GPU savings. Per-target post-processing is the same code as predict_mask, so
+        results match the single-tile path (modulo float nondeterminism from batch size).
+
+        Args:
+            targets: list of target images (paths, PIL Images, or tensors).
+            batch_size: number of target tiles encoded per forward.
+        Returns:
+            list of (H, W) masks, one per target, in input order.
+        """
+        if self._ref_images is None or self._ref_masks is None:
+            raise RuntimeError('segment_batch() requires reference image(s) and mask(s).')
+        ctx = self._build_reference_context(self._ref_images, self._ref_masks)
+
+        tgt_tensors, tgt_sizes = [], []
+        for t in targets:
+            img_t, size = load_image(t, self._transform, self.device)  # (1, C, H, W)
+            tgt_tensors.append(img_t)
+            tgt_sizes.append(size)
+
+        masks = []
+        bs = max(1, batch_size)
+        for start in range(0, len(tgt_tensors), bs):
+            chunk = tgt_tensors[start:start + bs]
+            sizes = tgt_sizes[start:start + bs]
+            x = torch.cat(chunk, dim=0)                                    # (n, C, H, W)
+            feats = F.normalize(self._extract_features_2d(x), p=2, dim=1)  # (n, C, h, w)
+            feats_deb = self._debias_2d(feats)
+            for i in range(len(chunk)):
+                # _finalize_mask resizes to the per-target original size.
+                self._orig_tgt_size = sizes[i]
+                masks.append(
+                    self._segment_with_context(feats[i:i + 1], feats_deb[i:i + 1], chunk[i], ctx)
+                )
+        self.reset_state()
+        return masks
+
     def match(self, src_kps: torch.Tensor, use_debiased: bool = True) -> torch.Tensor:
         """Match source keypoints using previously set reference and target.
         
@@ -244,6 +287,82 @@ class INSID3(nn.Module):
         x = einops.rearrange(imgs, 'b t c h w -> (b t) c h w')
         fmaps = self.encoder.get_intermediate_layers(x, n=1, reshape=True)[0]
         return einops.rearrange(fmaps, '(b t) c h w -> b t c h w', b=B)
+
+    def _extract_features_2d(self, imgs: torch.Tensor) -> torch.Tensor:
+        """Encoder feature map for a plain (N, C, H, W) batch → (N, C, h, w)."""
+        return self.encoder.get_intermediate_layers(imgs, n=1, reshape=True)[0]
+
+    def _debias_2d(self, fmaps_norm: torch.Tensor) -> torch.Tensor:
+        """Positional debiasing for (N, C, h, w) features (reuses _debias_features)."""
+        return self._debias_features(fmaps_norm.unsqueeze(1))[:, 0]
+
+    # ──────── Batched inference (shared with segment_batch) ────────
+
+    def _build_reference_context(self, ref_images: torch.Tensor, ref_masks: torch.Tensor) -> dict:
+        """Encode references once and precompute the target-independent quantities.
+
+        Mirrors the reference side of predict_mask so the batched path reuses identical
+        math: the debiased reference features, downsampling-ready masks, and the
+        averaged foreground prototype.
+        """
+        feat_refs = F.normalize(self._extract_features_2d(ref_images), p=2, dim=1)  # (S, C, h, w)
+        feat_refs_deb = self._debias_2d(feat_refs)
+        S, C, h, w = feat_refs_deb.shape
+        ref_masks = ref_masks.unsqueeze(1)  # (S, 1, H, W)
+
+        ref_prototypes = []
+        for s in range(S):
+            mask_s = downsample_mask(ref_masks[s:s + 1], h, w)
+            fg = feat_refs_deb[s][:, mask_s]
+            if fg.shape[1] > 0:
+                ref_prototypes.append(fg.mean(dim=1))
+        ref_prototype = F.normalize(
+            torch.stack(ref_prototypes).mean(dim=0), p=2, dim=0
+        ).unsqueeze(1)
+
+        return {"S": S, "C": C, "h": h, "w": w,
+                "feat_refs_deb": feat_refs_deb, "ref_masks": ref_masks,
+                "ref_prototype": ref_prototype}
+
+    def _segment_with_context(self, feat_tgt: torch.Tensor, feat_tgt_deb: torch.Tensor,
+                              tgt_image: torch.Tensor, ctx: dict) -> torch.Tensor:
+        """Per-target segmentation given a precomputed reference context.
+
+        Identical to the target side of predict_mask; only the feature source differs
+        (passed in, already encoded + debiased).
+        """
+        S, C, h, w = ctx["S"], ctx["C"], ctx["h"], ctx["w"]
+        ref_masks = ctx["ref_masks"]
+        ref_prototype = ctx["ref_prototype"]
+        feat_refs_deb = ctx["feat_refs_deb"].unsqueeze(0)  # (1, S, C, h, w)
+
+        if self.candidate_method == "contrastive":
+            candidate_mask = self._locate_candidates_contrastive(
+                feat_refs_deb, ref_masks, feat_tgt_deb, ref_prototype, h, w
+            )
+        else:
+            sim_maps = [
+                torch.einsum('bchw,bcxy->bhwxy', feat_refs_deb[:, m], feat_tgt_deb)
+                for m in range(S)
+            ]
+            candidate_mask = self._locate_candidates_vote(
+                sim_maps, ref_masks, feat_tgt_deb, ref_prototype, h, w
+            )
+        if candidate_mask.sum() == 0:
+            return self._finalize_mask(candidate_mask, tgt_image)
+
+        feat_tgt_flat = feat_tgt[0].reshape(C, -1).permute(1, 0)
+        cluster_labels = agglomerative_clustering(feat_tgt_flat, self.tau).reshape(h, w)
+        K = int(cluster_labels.max().item()) + 1
+
+        feat_tgt_deb_flat = feat_tgt_deb[0].reshape(C, -1).permute(1, 0)
+        cluster_protos = compute_cluster_prototypes(feat_tgt_deb_flat, cluster_labels.view(-1), K)
+
+        pred_mask = self._seed_and_aggregate(
+            candidate_mask, cluster_labels, cluster_protos, K,
+            ref_prototype, feat_tgt, feat_tgt_deb, h, w
+        )
+        return self._finalize_mask(pred_mask, tgt_image)
 
     # ──────── Positional debiasing ────────
 
