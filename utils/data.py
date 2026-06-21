@@ -53,7 +53,14 @@ def load_image(
         orig_size = (image.height, image.width)
         image_tensor = transform(image).unsqueeze(0)
 
-    return image_tensor.to(device), orig_size
+    # Pin CPU-origin tensors and transfer asynchronously so the H2D copy overlaps
+    # with the encoder forward (the next op). The tensor-input branch may already be
+    # on GPU, so guard on the source device.
+    if str(device).startswith("cuda") and image_tensor.device.type == "cpu":
+        image_tensor = image_tensor.pin_memory().to(device, non_blocking=True)
+    else:
+        image_tensor = image_tensor.to(device)
+    return image_tensor, orig_size
 
 
 def load_mask(

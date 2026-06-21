@@ -32,10 +32,14 @@ class INSID3(nn.Module):
         bg_beta: float = 0.30,
         bg_gamma: float = 0.45,
         bg_top_k: int = 10,
+        amp_dtype: str = "none",
     ):
         super().__init__()
         self.encoder = encoder
         self.device = device
+        # bf16 autocast for the encoder forward only; features are recast to fp32 so
+        # all downstream matching/clustering/SVD math is numerically unchanged.
+        self._amp_dtype = torch.bfloat16 if amp_dtype == "bf16" else None
         self.image_size = image_size
         self.svd_components = svd_components
         self.tau = tau
@@ -282,15 +286,24 @@ class INSID3(nn.Module):
     
     # ──────── Feature extraction ────────
 
+    def _encode(self, x: torch.Tensor) -> torch.Tensor:
+        """Single encoder entry point. Runs get_intermediate_layers under optional
+        bf16 autocast and returns fp32 features so downstream math stays fp32."""
+        if self._amp_dtype is not None and x.is_cuda:
+            with torch.autocast("cuda", dtype=self._amp_dtype):
+                out = self.encoder.get_intermediate_layers(x, n=1, reshape=True)[0]
+            return out.float()
+        return self.encoder.get_intermediate_layers(x, n=1, reshape=True)[0]
+
     def _extract_features(self, imgs: torch.Tensor) -> torch.Tensor:
         B, T = imgs.shape[:2]
         x = einops.rearrange(imgs, 'b t c h w -> (b t) c h w')
-        fmaps = self.encoder.get_intermediate_layers(x, n=1, reshape=True)[0]
+        fmaps = self._encode(x)
         return einops.rearrange(fmaps, '(b t) c h w -> b t c h w', b=B)
 
     def _extract_features_2d(self, imgs: torch.Tensor) -> torch.Tensor:
         """Encoder feature map for a plain (N, C, H, W) batch → (N, C, h, w)."""
-        return self.encoder.get_intermediate_layers(imgs, n=1, reshape=True)[0]
+        return self._encode(imgs)
 
     def _debias_2d(self, fmaps_norm: torch.Tensor) -> torch.Tensor:
         """Positional debiasing for (N, C, h, w) features (reuses _debias_features)."""

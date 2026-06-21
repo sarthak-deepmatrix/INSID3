@@ -46,6 +46,7 @@ def build_insid3(
     bg_beta: float = 0.30,
     bg_gamma: float = 0.45,
     bg_top_k: int = 10,
+    amp_dtype: str = "none",
 ):
     encoder = _build_encoder(model_size)
     model = INSID3(
@@ -61,9 +62,19 @@ def build_insid3(
         bg_beta=bg_beta,
         bg_gamma=bg_gamma,
         bg_top_k=bg_top_k,
+        amp_dtype=amp_dtype,
     )
     for param in model.parameters():
         param.requires_grad = False
+    return model
+
+
+def maybe_compile_encoder(model, device: str, compile_encoder: bool, compile_mode: str = "default"):
+    """torch.compile the encoder in place when requested (CUDA only). Tile shapes are
+    static (image_size²); only the batch dim varies, so recompiles are bounded. The
+    first forward triggers compilation — warm up before timing."""
+    if compile_encoder and str(device).startswith("cuda"):
+        model.encoder = torch.compile(model.encoder, mode=compile_mode)
     return model
 
 
@@ -81,4 +92,5 @@ def build_insid3_from_args(args):
         bg_beta=args.bg_beta,
         bg_gamma=args.bg_gamma,
         bg_top_k=args.bg_top_k,
+        amp_dtype=getattr(args, 'amp_dtype', 'none'),
     )
