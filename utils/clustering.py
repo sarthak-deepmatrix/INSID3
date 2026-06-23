@@ -2,11 +2,19 @@
 
 import torch
 import torch.nn.functional as F
-from sklearn.cluster import AgglomerativeClustering
+from scipy.cluster.hierarchy import fcluster, linkage
+from scipy.spatial.distance import squareform
 
 
 def agglomerative_clustering(X: torch.Tensor, tau: float) -> torch.Tensor:
     """Partition patches into clusters using cosine-distance agglomerative clustering.
+
+    Average-linkage on cosine distance — the same partition the sklearn
+    ``AgglomerativeClustering(metric='precomputed', linkage='average')`` produced, but via
+    scipy's O(N^2) nn-chain ``linkage`` (~2x faster, and scipy is already a dependency).
+    The cosine matrix is computed on-device; only the inherently sequential linkage step
+    runs on CPU. Returns 0-based contiguous labels (callers use ``labels.max()+1`` as K
+    and index directly by label).
 
     Args:
         X: (N, C) L2-normalized patch features.
@@ -15,13 +23,14 @@ def agglomerative_clustering(X: torch.Tensor, tau: float) -> torch.Tensor:
     Returns:
         (N,) integer cluster labels.
     """
+    n = X.shape[0]
+    if n <= 1:
+        return torch.zeros(n, dtype=torch.long, device=X.device)
     S = (X @ X.T).clamp(-1, 1)
     D = (1.0 - S).cpu().numpy()
-    ac = AgglomerativeClustering(
-        n_clusters=None, metric='precomputed',
-        linkage='average', distance_threshold=float(1.0 - tau),
-    )
-    labels = ac.fit_predict(D)
+    cond = squareform(D, checks=False)                                  # condensed upper triangle
+    Z = linkage(cond, method='average')                                # nn-chain, O(N^2)
+    labels = fcluster(Z, t=float(1.0 - tau), criterion='distance') - 1  # 1..K -> 0..K-1
     return torch.from_numpy(labels).long().to(X.device)
 
 
