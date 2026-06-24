@@ -25,6 +25,12 @@ import torch.nn.functional as F
 
 logger = logging.getLogger(__name__)
 
+# Version sentinel: printed once on import so you can confirm the RUNNING process
+# loaded this file (and not a stale copy / .pyc on another machine). If you don't see
+# "BUILD crf-images-dir-v2" in the logs, the deployed segment_with_cache.py is stale —
+# sync it and clear __pycache__.
+logger.info("segment_with_cache BUILD crf-images-dir-v2 loaded from %s", __file__)
+
 
 class CachedSegmenter:
     """Encode-once / render-many wrapper around a built INSID3 model.
@@ -179,7 +185,18 @@ class CachedSegmenter:
         if out and postprocess:
             from utils.mask_processor import MaskFilterPipeline
 
-            MaskFilterPipeline.from_config(postprocess).apply_dir(out)
+            # Pass the source images dir so image-aware filters (CRF, watershed) actually
+            # run — CRFFilter returns the mask unchanged when image is None. The target
+            # tile PNGs share the mask filenames (cell_*.png), matched by apply_dir.
+            src_images_dir = Path(self.target_tiles[0][1]).parent if self.target_tiles else None
+            filter_names = [fc.get("name") for fc in postprocess]
+            logger.info(
+                "Postprocess: applying %d filter(s) %s to masks in %s (source images: %s)",
+                len(postprocess), filter_names, out, src_images_dir,
+            )
+            MaskFilterPipeline.from_config(postprocess).apply_dir(out, src_images_dir)
+        elif out:
+            logger.info("Postprocess: none (postprocess=%r) — masks written raw, no CRF", postprocess)
         return masks
 
 
