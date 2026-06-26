@@ -1,11 +1,136 @@
 """Clustering utilities."""
 
+import atexit
+import logging
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
+
+import numpy as np
 import torch
 import torch.nn.functional as F
 from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.spatial.distance import squareform
 
+from _linkage_worker import linkage_from_condensed  # bare top-level: spawn-child importable
 from utils.data import downsample_mask
+
+logger = logging.getLogger("insid3.clustering")
+
+
+def cosine_distance_cpu(X: torch.Tensor) -> "tuple[np.ndarray | None, int]":
+    """GPU cosine-distance matrix → host numpy (the device-touching half of clustering).
+
+    Computes the (N, N) cosine-distance matrix on-device, then copies it to the host.
+    This is the only part of agglomerative clustering that touches CUDA, so it must run
+    on the thread that owns the stream; the returned array feeds ``linkage_labels`` which
+    is pure CPU and safe to run in a worker thread.
+
+    Returns:
+        (D, n) where ``D`` is the (N, N) float distance matrix on the host (or ``None``
+        when ``N <= 1``, i.e. nothing to cluster) and ``n`` is the patch count.
+    """
+    n = X.shape[0]
+    if n <= 1:
+        return None, n
+    S = (X @ X.T).clamp(-1, 1)
+    return (1.0 - S).cpu().numpy(), n
+
+
+def linkage_labels(D: "np.ndarray | None", n: int, tau: float) -> np.ndarray:
+    """Average-linkage partition from a host distance matrix (pure CPU, GIL-released).
+
+    ``squareform``/``linkage``/``fcluster`` are all C routines that release the GIL, so
+    calling this from a ``ThreadPoolExecutor`` runs many tiles' linkages concurrently on
+    separate cores — the win that hides the per-tile clustering stall behind the GPU.
+    Returns 0-based contiguous labels (callers use ``labels.max()+1`` as K).
+    """
+    if D is None:
+        return np.zeros(n, dtype=np.int64)
+    cond = squareform(D, checks=False)                                  # condensed upper triangle
+    Z = linkage(cond, method='average')                                # nn-chain, O(N^2)
+    return fcluster(Z, t=float(1.0 - tau), criterion='distance') - 1   # 1..K -> 0..K-1
+
+
+# ── Clustering process pool ───────────────────────────────────────────────────
+# scipy's `linkage` holds the GIL, so threads don't parallelize it (measured ~1.0x);
+# only separate processes give real multi-core speedup (measured ~2x at batch 8, more
+# in steady state). The pool is a persistent, lazily-built singleton (spawn context, so
+# CUDA in the parent is untouched) reused across every batch — spawn startup is paid once.
+
+_LINKAGE_POOL = None
+_LINKAGE_POOL_WORKERS = 0
+_LINKAGE_POOL_DISABLED = False  # set once if the pool can't be built (e.g. daemonic parent)
+
+
+def _get_linkage_pool(workers: int):
+    """Return the shared ProcessPoolExecutor, or None to signal a serial fallback.
+
+    None is returned when workers<=1, when we're inside a daemonic process (multiprocessing
+    Pool workers — e.g. parallel_infer's GPU workers — are not allowed to spawn children),
+    or if pool construction ever fails. In all those cases the caller clusters serially.
+    """
+    global _LINKAGE_POOL, _LINKAGE_POOL_WORKERS, _LINKAGE_POOL_DISABLED
+    if workers <= 1 or _LINKAGE_POOL_DISABLED:
+        return None
+    if multiprocessing.current_process().daemon:
+        # Daemonic (e.g. a parallel_infer worker): can't have children. Use that path's
+        # own --procs parallelism instead and cluster serially here. Warn once.
+        _LINKAGE_POOL_DISABLED = True
+        logger.info("Clustering pool disabled in daemonic process; clustering serially "
+                    "(use parallel_infer --procs for parallelism here).")
+        return None
+    if _LINKAGE_POOL is not None and _LINKAGE_POOL_WORKERS == workers:
+        return _LINKAGE_POOL
+    try:
+        ctx = multiprocessing.get_context("spawn")  # don't fork a CUDA-initialized parent
+        if _LINKAGE_POOL is not None:
+            _LINKAGE_POOL.shutdown(wait=False)
+        _LINKAGE_POOL = ProcessPoolExecutor(max_workers=workers, mp_context=ctx)
+        _LINKAGE_POOL_WORKERS = workers
+        atexit.register(_shutdown_linkage_pool)
+        return _LINKAGE_POOL
+    except Exception as e:  # noqa: BLE001 — any failure → serial, never crash inference
+        _LINKAGE_POOL_DISABLED = True
+        logger.warning("Could not start clustering pool (%s); clustering serially.", e)
+        return None
+
+
+def _shutdown_linkage_pool():
+    global _LINKAGE_POOL
+    if _LINKAGE_POOL is not None:
+        _LINKAGE_POOL.shutdown(wait=False)
+        _LINKAGE_POOL = None
+
+
+def parallel_linkage_labels(dists: list, tau: float, workers: int) -> list:
+    """Average-linkage labels for many tiles, fanned across the clustering process pool.
+
+    Args:
+        dists: list of ``(D, n)`` from :func:`cosine_distance_cpu` — ``D`` the (N, N) host
+            distance matrix (or None when n<=1).
+        tau: similarity threshold.
+        workers: pool size; <=1 (or a daemonic/unavailable pool) clusters serially.
+
+    Returns:
+        list of 0-based label arrays, aligned with ``dists``. Identical to mapping
+        :func:`linkage_labels` over ``dists`` — only the execution is parallel.
+    """
+    pool = _get_linkage_pool(workers)
+    if pool is None:
+        return [linkage_labels(D, n, tau) for D, n in dists]
+    out: list = [None] * len(dists)
+    tasks, idx = [], []
+    for i, (D, n) in enumerate(dists):
+        if D is None:
+            out[i] = np.zeros(n, dtype=np.int64)
+        else:
+            # Condense parent-side: halves the pickled payload vs a full square matrix.
+            tasks.append((squareform(D, checks=False), tau))
+            idx.append(i)
+    if tasks:
+        for i, lab in zip(idx, pool.map(linkage_from_condensed, tasks)):
+            out[i] = lab
+    return out
 
 
 def agglomerative_clustering(X: torch.Tensor, tau: float) -> torch.Tensor:
@@ -18,6 +143,10 @@ def agglomerative_clustering(X: torch.Tensor, tau: float) -> torch.Tensor:
     runs on CPU. Returns 0-based contiguous labels (callers use ``labels.max()+1`` as K
     and index directly by label).
 
+    This is the single-tile composition of :func:`cosine_distance_cpu` +
+    :func:`linkage_labels`; the batched path calls those two halves directly so the CPU
+    half can be parallelized across a chunk's tiles.
+
     Args:
         X: (N, C) L2-normalized patch features.
         tau: similarity threshold (clusters are split below 1 - tau distance).
@@ -25,14 +154,8 @@ def agglomerative_clustering(X: torch.Tensor, tau: float) -> torch.Tensor:
     Returns:
         (N,) integer cluster labels.
     """
-    n = X.shape[0]
-    if n <= 1:
-        return torch.zeros(n, dtype=torch.long, device=X.device)
-    S = (X @ X.T).clamp(-1, 1)
-    D = (1.0 - S).cpu().numpy()
-    cond = squareform(D, checks=False)                                  # condensed upper triangle
-    Z = linkage(cond, method='average')                                # nn-chain, O(N^2)
-    labels = fcluster(Z, t=float(1.0 - tau), criterion='distance') - 1  # 1..K -> 0..K-1
+    D, n = cosine_distance_cpu(X)
+    labels = linkage_labels(D, n, tau)
     return torch.from_numpy(labels).long().to(X.device)
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -9,7 +10,13 @@ import einops
 import math
 from PIL import Image
 
-from utils.clustering import agglomerative_clustering, compute_cluster_prototypes, compute_ref_prototype
+from utils.clustering import (
+    agglomerative_clustering,
+    cosine_distance_cpu,
+    parallel_linkage_labels,
+    compute_cluster_prototypes,
+    compute_ref_prototype,
+)
 from utils.data import build_transform, downsample_mask, load_image, load_mask
 from utils.keypoints import kernel_softargmax_get_matches_logits, rescale_points
 from utils.refinement import upsample_mask, init_crf, crf_refine
@@ -34,10 +41,16 @@ class INSID3(nn.Module):
         bg_top_k: int = 10,
         amp_dtype: str = "none",
         backward_matcher: str = "exact",
+        cluster_workers: int = 0,
     ):
         super().__init__()
         self.encoder = encoder
         self.device = device
+        # Threads used to parallelize the per-tile agglomerative-linkage step across a
+        # batch in segment_batch. scipy's linkage is CPU-bound and releases the GIL, so a
+        # pool runs many tiles' linkages concurrently, hiding the clustering stall behind
+        # the GPU. 0 = auto (min(batch, cpu_count)); 1 = serial.
+        self._cluster_workers = cluster_workers
         # bf16 autocast for the encoder forward only; features are recast to fp32 so
         # all downstream matching/clustering/SVD math is numerically unchanged.
         self._amp_dtype = torch.bfloat16 if amp_dtype == "bf16" else None
@@ -142,19 +155,50 @@ class INSID3(nn.Module):
             tgt_tensors.append(img_t)
             tgt_sizes.append(size)
 
-        masks = []
+        masks = [None] * len(tgt_tensors)
         bs = max(1, batch_size)
+        C = ctx["C"]
         for start in range(0, len(tgt_tensors), bs):
             chunk = tgt_tensors[start:start + bs]
             sizes = tgt_sizes[start:start + bs]
             x = torch.cat(chunk, dim=0)                                    # (n, C, H, W)
             feats = F.normalize(self._extract_features_2d(x), p=2, dim=1)  # (n, C, h, w)
             feats_deb = self._debias_2d(feats)
-            for i in range(len(chunk)):
-                # _finalize_mask resizes to the per-target original size.
-                self._orig_tgt_size = sizes[i]
-                masks.append(
-                    self._segment_with_context(feats[i:i + 1], feats_deb[i:i + 1], chunk[i], ctx)
+
+            # Phase 1 (GPU, serial): per tile, locate candidates and — for tiles that have
+            # any — pull the cosine-distance matrix to the host. The encoder forward above
+            # and these matmuls are the GPU's only work for this chunk.
+            n_chunk = len(chunk)
+            cand_masks = [self._candidate_mask(feats_deb[i:i + 1], ctx) for i in range(n_chunk)]
+            dists, ns, to_cluster = [None] * n_chunk, [0] * n_chunk, []
+            for i in range(n_chunk):
+                if cand_masks[i].sum() == 0:
+                    continue  # no candidates → no clustering needed (finalized empty below)
+                feat_flat = feats[i].reshape(C, -1).permute(1, 0)
+                dists[i], ns[i] = cosine_distance_cpu(feat_flat)
+                to_cluster.append(i)
+
+            # Phase 2 (CPU process pool): scipy linkage holds the GIL, so the tiles are
+            # clustered in separate processes — the step that previously stalled the GPU
+            # once per tile is spread across cores, collapsing the per-chunk wall time.
+            labels_np = {}
+            if to_cluster:
+                workers = self._cluster_workers or min(bs, os.cpu_count() or 1)
+                labels = parallel_linkage_labels(
+                    [(dists[i], ns[i]) for i in to_cluster], self.tau, workers
+                )
+                labels_np = dict(zip(to_cluster, labels))
+
+            # Phase 3 (GPU, serial): finish each tile (prototypes + aggregation + finalize).
+            for i in range(n_chunk):
+                self._orig_tgt_size = sizes[i]  # _finalize_mask resizes to the per-target size
+                if cand_masks[i].sum() == 0:
+                    masks[start + i] = self._finalize_mask(cand_masks[i], chunk[i])
+                    continue
+                _, _, h, w = feats_deb.shape
+                cluster_labels = torch.from_numpy(labels_np[i]).long().to(self.device).reshape(h, w)
+                masks[start + i] = self._aggregate_with_labels(
+                    feats[i:i + 1], feats_deb[i:i + 1], chunk[i], ctx, cand_masks[i], cluster_labels
                 )
         self.reset_state()
         return masks
@@ -331,33 +375,34 @@ class INSID3(nn.Module):
                 "ref_prototype": ref_prototype,
                 "ref_indices": ref_indices, "bg_index": bg_index}
 
-    def _segment_with_context(self, feat_tgt: torch.Tensor, feat_tgt_deb: torch.Tensor,
-                              tgt_image: torch.Tensor, ctx: dict) -> torch.Tensor:
-        """Per-target segmentation given a precomputed reference context.
-
-        Identical to the target side of predict_mask; only the feature source differs
-        (passed in, already encoded + debiased).
-        """
-        S, C, h, w = ctx["S"], ctx["C"], ctx["h"], ctx["w"]
+    def _candidate_mask(self, feat_tgt_deb: torch.Tensor, ctx: dict) -> torch.Tensor:
+        """Locate candidate target patches given a precomputed reference context."""
+        h, w = ctx["h"], ctx["w"]
         ref_masks = ctx["ref_masks"]
         ref_prototype = ctx["ref_prototype"]
         feat_refs_deb = ctx["feat_refs_deb"].unsqueeze(0)  # (1, S, C, h, w)
-
         if self.candidate_method == "contrastive":
-            candidate_mask = self._locate_candidates_contrastive(
+            return self._locate_candidates_contrastive(
                 feat_refs_deb, ref_masks, feat_tgt_deb, ref_prototype, h, w,
                 bg_index=ctx.get("bg_index"),
             )
-        else:
-            candidate_mask = self._locate_candidates_vote(
-                feat_refs_deb, ref_masks, feat_tgt_deb, ref_prototype, h, w,
-                ref_indices=ctx.get("ref_indices"),
-            )
-        if candidate_mask.sum() == 0:
-            return self._finalize_mask(candidate_mask, tgt_image)
+        return self._locate_candidates_vote(
+            feat_refs_deb, ref_masks, feat_tgt_deb, ref_prototype, h, w,
+            ref_indices=ctx.get("ref_indices"),
+        )
 
-        feat_tgt_flat = feat_tgt[0].reshape(C, -1).permute(1, 0)
-        cluster_labels = agglomerative_clustering(feat_tgt_flat, self.tau).reshape(h, w)
+    def _aggregate_with_labels(self, feat_tgt: torch.Tensor, feat_tgt_deb: torch.Tensor,
+                               tgt_image: torch.Tensor, ctx: dict,
+                               candidate_mask: torch.Tensor,
+                               cluster_labels: torch.Tensor) -> torch.Tensor:
+        """Post-clustering target segmentation: prototypes + seed/aggregate + finalize.
+
+        Shared by the single-tile (`_segment_with_context`) and batched (`segment_batch`)
+        paths so both produce identical masks; only where ``cluster_labels`` is computed
+        differs (inline vs. parallelized across the batch).
+        """
+        C, h, w = ctx["C"], ctx["h"], ctx["w"]
+        ref_prototype = ctx["ref_prototype"]
         K = int(cluster_labels.max().item()) + 1
 
         feat_tgt_deb_flat = feat_tgt_deb[0].reshape(C, -1).permute(1, 0)
@@ -368,6 +413,24 @@ class INSID3(nn.Module):
             ref_prototype, feat_tgt, feat_tgt_deb, h, w
         )
         return self._finalize_mask(pred_mask, tgt_image)
+
+    def _segment_with_context(self, feat_tgt: torch.Tensor, feat_tgt_deb: torch.Tensor,
+                              tgt_image: torch.Tensor, ctx: dict) -> torch.Tensor:
+        """Per-target segmentation given a precomputed reference context.
+
+        Identical to the target side of predict_mask; only the feature source differs
+        (passed in, already encoded + debiased).
+        """
+        C, h, w = ctx["C"], ctx["h"], ctx["w"]
+        candidate_mask = self._candidate_mask(feat_tgt_deb, ctx)
+        if candidate_mask.sum() == 0:
+            return self._finalize_mask(candidate_mask, tgt_image)
+
+        feat_tgt_flat = feat_tgt[0].reshape(C, -1).permute(1, 0)
+        cluster_labels = agglomerative_clustering(feat_tgt_flat, self.tau).reshape(h, w)
+        return self._aggregate_with_labels(
+            feat_tgt, feat_tgt_deb, tgt_image, ctx, candidate_mask, cluster_labels
+        )
 
     # ──────── Positional debiasing ────────
 
