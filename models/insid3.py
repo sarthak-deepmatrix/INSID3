@@ -19,9 +19,9 @@ except Exception:  # noqa: BLE001
     _prof = None
 
 
-def _phase(name: str):
+def _phase(name: str, device: bool = True):
     """Time a pipeline step into the profiler's phase breakdown (no-op if unavailable)."""
-    return _prof.phase(name) if _prof is not None else contextlib.nullcontext()
+    return _prof.phase(name, device=device) if _prof is not None else contextlib.nullcontext()
 
 from utils.clustering import (
     agglomerative_clustering,
