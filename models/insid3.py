@@ -9,7 +9,7 @@ import einops
 import math
 from PIL import Image
 
-from utils.clustering import agglomerative_clustering, compute_cluster_prototypes
+from utils.clustering import agglomerative_clustering, compute_cluster_prototypes, compute_ref_prototype
 from utils.data import build_transform, downsample_mask, load_image, load_mask
 from utils.keypoints import kernel_softargmax_get_matches_logits, rescale_points
 from utils.refinement import upsample_mask, init_crf, crf_refine
@@ -199,15 +199,7 @@ class INSID3(nn.Module):
         feat_tgt_deb = fmaps_debiased[:, S]
 
         # Reference prototype (averaged across shots)
-        ref_prototypes = []
-        for s in range(S):
-            mask_s = downsample_mask(ref_masks[s:s+1], h, w)
-            fg = feat_refs_deb[0, s, :, mask_s]
-            if fg.shape[1] > 0:
-                ref_prototypes.append(fg.mean(dim=1))
-        ref_prototype = F.normalize(
-            torch.stack(ref_prototypes).mean(dim=0), p=2, dim=0
-        ).unsqueeze(1)
+        ref_prototype = compute_ref_prototype(feat_refs_deb[0], ref_masks)
 
         # Candidate localization (forward + backward matching)
         if self.candidate_method == "contrastive":
@@ -323,15 +315,7 @@ class INSID3(nn.Module):
         S, C, h, w = feat_refs_deb.shape
         ref_masks = ref_masks.unsqueeze(1)  # (S, 1, H, W)
 
-        ref_prototypes = []
-        for s in range(S):
-            mask_s = downsample_mask(ref_masks[s:s + 1], h, w)
-            fg = feat_refs_deb[s][:, mask_s]
-            if fg.shape[1] > 0:
-                ref_prototypes.append(fg.mean(dim=1))
-        ref_prototype = F.normalize(
-            torch.stack(ref_prototypes).mean(dim=0), p=2, dim=0
-        ).unsqueeze(1)
+        ref_prototype = compute_ref_prototype(feat_refs_deb, ref_masks)
 
         return {"S": S, "C": C, "h": h, "w": w,
                 "feat_refs_deb": feat_refs_deb, "ref_masks": ref_masks,

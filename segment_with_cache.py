@@ -82,7 +82,12 @@ class CachedSegmenter:
     def _load_or_build_ref_ctx(self) -> dict:
         if self.ref_ctx_path and self.ref_ctx_path.exists():
             logger.info("Loading cached reference context %s", self.ref_ctx_path)
-            return _to_device(torch.load(self.ref_ctx_path, map_location="cpu"), self.device)
+            from reference_bundle import unwrap_ctx
+
+            # Accepts both a bare ref_ctx.pt and a portable reference bundle
+            # (export/merge output dropped in as ref_ctx_path).
+            loaded = torch.load(self.ref_ctx_path, map_location="cpu", weights_only=False)
+            return _to_device(unwrap_ctx(loaded), self.device)
 
         m = self.model
         m.reset_state()

@@ -5,6 +5,8 @@ import torch.nn.functional as F
 from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.spatial.distance import squareform
 
+from utils.data import downsample_mask
+
 
 def agglomerative_clustering(X: torch.Tensor, tau: float) -> torch.Tensor:
     """Partition patches into clusters using cosine-distance agglomerative clustering.
@@ -51,3 +53,34 @@ def compute_cluster_prototypes(X: torch.Tensor, labels: torch.Tensor, K: int) ->
         mu = X[idx].mean(dim=0) if idx.any() else torch.randn_like(X[0])
         protos.append(F.normalize(mu, p=2, dim=0).unsqueeze(0))
     return torch.cat(protos, dim=0)
+
+
+def compute_ref_prototype(feat_refs_deb: torch.Tensor, ref_masks: torch.Tensor) -> torch.Tensor:
+    """Aggregate masked foreground patches into a single reference prototype.
+
+    Per reference, average the debiased features under its (downsampled) foreground
+    mask; average those per-reference means across references with equal weight, then
+    L2-normalize. References whose mask is empty (negative examples) contribute nothing.
+
+    This is the single source of truth for the reference prototype: ``predict_mask``,
+    ``_build_reference_context``, and the merge of portable reference bundles all call
+    it, so a merged bundle's prototype is bit-identical to a single combined run.
+
+    Args:
+        feat_refs_deb: (S, C, h, w) L2-normalized, positionally-debiased ref features.
+        ref_masks: (S, 1, H, W) binary masks at image resolution.
+
+    Returns:
+        (C, 1) L2-normalized prototype.
+    """
+    S = feat_refs_deb.shape[0]
+    _, _, h, w = feat_refs_deb.shape
+    ref_prototypes = []
+    for s in range(S):
+        mask_s = downsample_mask(ref_masks[s:s + 1], h, w)
+        fg = feat_refs_deb[s][:, mask_s]
+        if fg.shape[1] > 0:
+            ref_prototypes.append(fg.mean(dim=1))
+    return F.normalize(
+        torch.stack(ref_prototypes).mean(dim=0), p=2, dim=0
+    ).unsqueeze(1)
