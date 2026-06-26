@@ -102,8 +102,53 @@ def _shutdown_linkage_pool():
         _LINKAGE_POOL = None
 
 
+class LinkageHandle:
+    """Deferred result of a clustering submission (Tier 2 producer/consumer).
+
+    ``submit_linkage`` returns this immediately after dispatching the linkages to the pool,
+    so the caller can do other work (e.g. encode the next chunk on the GPU) before blocking
+    on :meth:`result`. When the pool is unavailable the labels are computed eagerly and
+    :meth:`result` just returns them, so callers need no special-casing.
+    """
+
+    def __init__(self, out: list, pending: list):
+        self._out = out                # label arrays, with None placeholders for `pending`
+        self._pending = pending        # list of (index, Future)
+
+    def result(self) -> list:
+        """Block until every linkage finishes; return labels aligned with the input."""
+        for i, fut in self._pending:
+            self._out[i] = fut.result()
+        return self._out
+
+
+def submit_linkage(dists: list, tau: float, workers: int) -> LinkageHandle:
+    """Dispatch per-tile linkage to the pool and return a :class:`LinkageHandle` at once.
+
+    Condensing happens parent-side (halves the pickled payload vs a full square matrix).
+    n<=1 tiles are filled inline. With no pool (workers<=1 / daemonic / unavailable) the
+    work runs eagerly and the handle resolves immediately — same result, no overlap.
+    """
+    pool = _get_linkage_pool(workers)
+    out: list = [None] * len(dists)
+    if pool is None:
+        for i, (D, n) in enumerate(dists):
+            out[i] = linkage_labels(D, n, tau)
+        return LinkageHandle(out, [])
+    pending = []
+    for i, (D, n) in enumerate(dists):
+        if D is None:
+            out[i] = np.zeros(n, dtype=np.int64)
+        else:
+            pending.append((i, pool.submit(linkage_from_condensed, (squareform(D, checks=False), tau))))
+    return LinkageHandle(out, pending)
+
+
 def parallel_linkage_labels(dists: list, tau: float, workers: int) -> list:
-    """Average-linkage labels for many tiles, fanned across the clustering process pool.
+    """Blocking average-linkage labels for many tiles (the Tier 1 batch path).
+
+    Equivalent to ``submit_linkage(...).result()``; kept as the simple entry point for the
+    non-pipelined batched path. See :func:`submit_linkage` for the overlapping variant.
 
     Args:
         dists: list of ``(D, n)`` from :func:`cosine_distance_cpu` — ``D`` the (N, N) host
@@ -112,25 +157,9 @@ def parallel_linkage_labels(dists: list, tau: float, workers: int) -> list:
         workers: pool size; <=1 (or a daemonic/unavailable pool) clusters serially.
 
     Returns:
-        list of 0-based label arrays, aligned with ``dists``. Identical to mapping
-        :func:`linkage_labels` over ``dists`` — only the execution is parallel.
+        list of 0-based label arrays, aligned with ``dists``.
     """
-    pool = _get_linkage_pool(workers)
-    if pool is None:
-        return [linkage_labels(D, n, tau) for D, n in dists]
-    out: list = [None] * len(dists)
-    tasks, idx = [], []
-    for i, (D, n) in enumerate(dists):
-        if D is None:
-            out[i] = np.zeros(n, dtype=np.int64)
-        else:
-            # Condense parent-side: halves the pickled payload vs a full square matrix.
-            tasks.append((squareform(D, checks=False), tau))
-            idx.append(i)
-    if tasks:
-        for i, lab in zip(idx, pool.map(linkage_from_condensed, tasks)):
-            out[i] = lab
-    return out
+    return submit_linkage(dists, tau, workers).result()
 
 
 def agglomerative_clustering(X: torch.Tensor, tau: float) -> torch.Tensor:

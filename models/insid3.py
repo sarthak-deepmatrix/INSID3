@@ -13,7 +13,7 @@ from PIL import Image
 from utils.clustering import (
     agglomerative_clustering,
     cosine_distance_cpu,
-    parallel_linkage_labels,
+    submit_linkage,
     compute_cluster_prototypes,
     compute_ref_prototype,
 )
@@ -149,59 +149,111 @@ class INSID3(nn.Module):
             raise RuntimeError('segment_batch() requires reference image(s) and mask(s).')
         ctx = self._build_reference_context(self._ref_images, self._ref_masks)
 
-        tgt_tensors, tgt_sizes = [], []
-        for t in targets:
-            img_t, size = load_image(t, self._transform, self.device)  # (1, C, H, W)
-            tgt_tensors.append(img_t)
-            tgt_sizes.append(size)
-
-        masks = [None] * len(tgt_tensors)
+        masks = []
         bs = max(1, batch_size)
-        C = ctx["C"]
-        for start in range(0, len(tgt_tensors), bs):
-            chunk = tgt_tensors[start:start + bs]
-            sizes = tgt_sizes[start:start + bs]
-            x = torch.cat(chunk, dim=0)                                    # (n, C, H, W)
-            feats = F.normalize(self._extract_features_2d(x), p=2, dim=1)  # (n, C, h, w)
-            feats_deb = self._debias_2d(feats)
-
-            # Phase 1 (GPU, serial): per tile, locate candidates and — for tiles that have
-            # any — pull the cosine-distance matrix to the host. The encoder forward above
-            # and these matmuls are the GPU's only work for this chunk.
-            n_chunk = len(chunk)
-            cand_masks = [self._candidate_mask(feats_deb[i:i + 1], ctx) for i in range(n_chunk)]
-            dists, ns, to_cluster = [None] * n_chunk, [0] * n_chunk, []
-            for i in range(n_chunk):
-                if cand_masks[i].sum() == 0:
-                    continue  # no candidates → no clustering needed (finalized empty below)
-                feat_flat = feats[i].reshape(C, -1).permute(1, 0)
-                dists[i], ns[i] = cosine_distance_cpu(feat_flat)
-                to_cluster.append(i)
-
-            # Phase 2 (CPU process pool): scipy linkage holds the GIL, so the tiles are
-            # clustered in separate processes — the step that previously stalled the GPU
-            # once per tile is spread across cores, collapsing the per-chunk wall time.
-            labels_np = {}
-            if to_cluster:
-                workers = self._cluster_workers or min(bs, os.cpu_count() or 1)
-                labels = parallel_linkage_labels(
-                    [(dists[i], ns[i]) for i in to_cluster], self.tau, workers
-                )
-                labels_np = dict(zip(to_cluster, labels))
-
-            # Phase 3 (GPU, serial): finish each tile (prototypes + aggregation + finalize).
-            for i in range(n_chunk):
-                self._orig_tgt_size = sizes[i]  # _finalize_mask resizes to the per-target size
-                if cand_masks[i].sum() == 0:
-                    masks[start + i] = self._finalize_mask(cand_masks[i], chunk[i])
-                    continue
-                _, _, h, w = feats_deb.shape
-                cluster_labels = torch.from_numpy(labels_np[i]).long().to(self.device).reshape(h, w)
-                masks[start + i] = self._aggregate_with_labels(
-                    feats[i:i + 1], feats_deb[i:i + 1], chunk[i], ctx, cand_masks[i], cluster_labels
-                )
+        for start in range(0, len(targets), bs):
+            chunk = targets[start:start + bs]
+            state = self._encode_chunk(chunk, ctx)             # Phase 1 (GPU)
+            handle = self._submit_chunk_clustering(state, bs)  # Phase 2 (pool, blocks below)
+            masks.extend(self._finalize_chunk(state, handle, ctx))  # Phase 3 (GPU)
         self.reset_state()
         return masks
+
+    def segment_stream(self, chunk_iter, ctx: dict, pipeline_depth: int = 2, batch_size: int = 8):
+        """Pipelined segmentation: overlap the cluster pool with the GPU encode (Tier 2).
+
+        ``chunk_iter`` yields lists of target images (one chunk each, already decoded by the
+        caller — typically a threaded prefetch). For each chunk this encodes on the GPU and
+        *submits* its linkages to the pool without blocking, then finalizes an earlier chunk
+        whose linkages have been running on the pool meanwhile. So the GPU encode of chunk
+        N+depth overlaps the clustering of chunk N. ``pipeline_depth`` chunks are kept
+        in flight (GPU feature buffers ~ depth × batch); 1 = minimal overlap, higher lets the
+        GPU run further ahead to keep the pool saturated. References must be set; ``ctx`` is
+        from ``_build_reference_context``. Yields (chunk, masks) per input chunk, in order.
+
+        ``with torch.no_grad()`` is used (not the decorator) because a decorator only wraps
+        generator *creation*, not iteration across yields.
+        """
+        from collections import deque
+        depth = max(1, pipeline_depth)
+        inflight: deque = deque()
+        with torch.no_grad():
+            for chunk in chunk_iter:
+                state = self._encode_chunk(chunk, ctx)                     # Phase 1 (GPU)
+                state["_handle"] = self._submit_chunk_clustering(state, batch_size)  # Phase 2
+                inflight.append(state)
+                if len(inflight) > depth:
+                    done = inflight.popleft()
+                    yield done["targets"], self._finalize_chunk(done, done["_handle"], ctx)
+            while inflight:
+                done = inflight.popleft()
+                yield done["targets"], self._finalize_chunk(done, done["_handle"], ctx)
+
+    # ──────── Batched/pipelined phases (shared) ────────
+
+    def _encode_chunk(self, targets: list, ctx: dict) -> dict:
+        """Phase 1 (GPU): encode a chunk, locate candidates, pull cosine distances to host.
+
+        Returns a state dict carried to clustering + finalize. The encoder forward and the
+        per-tile distance matmuls are the GPU's only work for this chunk.
+        """
+        C = ctx["C"]
+        tens, sizes = [], []
+        for t in targets:
+            img_t, size = load_image(t, self._transform, self.device)  # (1, C, H, W)
+            tens.append(img_t)
+            sizes.append(size)
+        x = torch.cat(tens, dim=0)                                     # (n, C, H, W)
+        feats = F.normalize(self._extract_features_2d(x), p=2, dim=1)  # (n, C, h, w)
+        feats_deb = self._debias_2d(feats)
+
+        n_chunk = len(tens)
+        cand_masks = [self._candidate_mask(feats_deb[i:i + 1], ctx) for i in range(n_chunk)]
+        dists, ns, to_cluster = [None] * n_chunk, [0] * n_chunk, []
+        for i in range(n_chunk):
+            if cand_masks[i].sum() == 0:
+                continue  # no candidates → no clustering needed (finalized empty below)
+            feat_flat = feats[i].reshape(C, -1).permute(1, 0)
+            dists[i], ns[i] = cosine_distance_cpu(feat_flat)
+            to_cluster.append(i)
+        return {"targets": targets, "tensors": tens, "sizes": sizes,
+                "feats": feats, "feats_deb": feats_deb, "cand_masks": cand_masks,
+                "dists": dists, "ns": ns, "to_cluster": to_cluster}
+
+    def _submit_chunk_clustering(self, state: dict, batch_size: int):
+        """Phase 2: dispatch the chunk's linkages to the pool; returns a LinkageHandle.
+
+        scipy linkage holds the GIL, so the tiles cluster in separate processes — the step
+        that stalled the GPU once per tile is spread across cores. The handle defers the
+        blocking ``.result()`` to finalize time so the caller can encode ahead meanwhile.
+        """
+        workers = self._cluster_workers or min(max(1, batch_size), os.cpu_count() or 1)
+        sub = [(state["dists"][i], state["ns"][i]) for i in state["to_cluster"]]
+        return submit_linkage(sub, self.tau, workers)
+
+    def _finalize_chunk(self, state: dict, handle, ctx: dict) -> list:
+        """Phase 3 (GPU): resolve labels, then prototypes + aggregation + finalize per tile."""
+        labels_np = dict(zip(state["to_cluster"], handle.result()))
+        feats, feats_deb = state["feats"], state["feats_deb"]
+        cand_masks, tensors, sizes = state["cand_masks"], state["tensors"], state["sizes"]
+        _, _, h, w = feats_deb.shape
+        masks = []
+        for i in range(len(tensors)):
+            self._orig_tgt_size = sizes[i]  # _finalize_mask resizes to the per-target size
+            if cand_masks[i].sum() == 0:
+                masks.append(self._finalize_mask(cand_masks[i], tensors[i]))
+                continue
+            cluster_labels = torch.from_numpy(labels_np[i]).long().to(self.device).reshape(h, w)
+            masks.append(self._aggregate_with_labels(
+                feats[i:i + 1], feats_deb[i:i + 1], tensors[i], ctx, cand_masks[i], cluster_labels
+            ))
+        return masks
+
+    def build_reference_context(self) -> dict:
+        """Public: encode the already-set references once for use with segment_stream."""
+        if self._ref_images is None or self._ref_masks is None:
+            raise RuntimeError('build_reference_context() requires reference image(s) and mask(s).')
+        return self._build_reference_context(self._ref_images, self._ref_masks)
 
     def match(self, src_kps: torch.Tensor, use_debiased: bool = True) -> torch.Tensor:
         """Match source keypoints using previously set reference and target.

@@ -146,6 +146,46 @@ def iter_prediction_batches(
             yield chunk_paths, chunk_imgs, masks
 
 
+def iter_prediction_batches_pipelined(
+    model,
+    ref_pairs: list[tuple[str, str]],
+    target_paths: list[str],
+    batch_size: int = 8,
+    num_workers: int = 0,
+    pipeline_depth: int = 2,
+):
+    """Yield (paths, images, masks) per batch, pipelined (Tier 2).
+
+    Like iter_prediction_batches, but instead of clustering each chunk to completion before
+    encoding the next, it drives model.segment_stream: references are encoded ONCE, tiles are
+    decoded ahead on a thread pool, and each chunk's linkages are submitted to the clustering
+    process pool while the GPU encodes later chunks — overlapping the (CPU-bound) clustering
+    with the (GPU-bound) encode. Falls back to no overlap automatically where the pool is
+    unavailable (e.g. a daemonic parallel_infer worker). Output order matches the input.
+    """
+    references = [(load_image(p), load_mask(m)) for p, m in ref_pairs]
+    for ref_image, ref_mask in references:
+        model.set_reference(ref_image, ref_mask)
+    ctx = model.build_reference_context()
+
+    bs = max(1, batch_size)
+    chunk_paths = [target_paths[i:i + bs] for i in range(0, len(target_paths), bs)]
+
+    with torch.no_grad(), ThreadPoolExecutor(max_workers=max(1, num_workers)) as executor:
+        def decoded_chunks():
+            # Decode each chunk's tiles in parallel, one chunk ahead of the GPU. The
+            # bounded handoff (segment_stream keeps pipeline_depth chunks in flight) caps
+            # how far decode/encode run ahead of clustering.
+            for cp in chunk_paths:
+                yield list(executor.map(load_image, cp))
+
+        stream = model.segment_stream(decoded_chunks(), ctx,
+                                      pipeline_depth=pipeline_depth, batch_size=bs)
+        for cp, (chunk_imgs, masks) in zip(chunk_paths, stream):
+            yield cp, chunk_imgs, masks
+    model.reset_state()
+
+
 def main(args: argparse.Namespace):
     print(args)
 
