@@ -55,6 +55,7 @@ class INSID3(nn.Module):
         amp_dtype: str = "none",
         backward_matcher: str = "exact",
         cluster_workers: int = 0,
+        amp_downstream: bool = False,
     ):
         super().__init__()
         self.encoder = encoder
@@ -67,6 +68,12 @@ class INSID3(nn.Module):
         # bf16 autocast for the encoder forward only; features are recast to fp32 so
         # all downstream matching/clustering/SVD math is numerically unchanged.
         self._amp_dtype = torch.bfloat16 if amp_dtype == "bf16" else None
+        # Optional bf16 autocast for the POST-encode matmuls (candidate + finalize), the
+        # two remaining GPU poles. A speed/accuracy trade-off: it perturbs the candidate
+        # threshold slightly, which the bg_beta/bg_gamma tuner absorbs. Clustering distance
+        # is deliberately kept fp32 by callers so cluster labels don't shift discretely.
+        # Mutable so the preview app can toggle it live (like bg_beta) without a rebuild.
+        self._amp_downstream = bool(amp_downstream)
         self.image_size = image_size
         self.svd_components = svd_components
         self.tau = tau
@@ -223,7 +230,7 @@ class INSID3(nn.Module):
             feats_deb = self._debias_2d(feats)
 
         n_chunk = len(tens)
-        with _phase("candidate"):                                         # forward/backward match
+        with _phase("candidate"), self._downstream_amp():                 # forward/backward match
             cand_masks = [self._candidate_mask(feats_deb[i:i + 1], ctx) for i in range(n_chunk)]
         with _phase("distance"):                                          # cosine matrix + H2D copy
             dists, ns, to_cluster = [None] * n_chunk, [0] * n_chunk, []
@@ -257,7 +264,7 @@ class INSID3(nn.Module):
         cand_masks, tensors, sizes = state["cand_masks"], state["tensors"], state["sizes"]
         _, _, h, w = feats_deb.shape
         masks = []
-        with _phase("finalize"):  # prototypes + aggregation + upsample/CRF (GPU)
+        with _phase("finalize"), self._downstream_amp():  # prototypes + aggregation + upsample (GPU)
             for i in range(len(tensors)):
                 self._orig_tgt_size = sizes[i]  # _finalize_mask resizes to the per-target size
                 if cand_masks[i].sum() == 0:
@@ -392,6 +399,18 @@ class INSID3(nn.Module):
     
     # ──────── Feature extraction ────────
 
+    def _downstream_amp(self):
+        """Optional bf16 autocast for the post-encode candidate + finalize matmuls.
+
+        A speed/accuracy trade-off toggled via ``self._amp_downstream`` (no-op on CPU).
+        Clustering distance is left fp32 by callers, so only the matching/aggregation
+        matmuls run bf16; the small candidate-threshold drift is absorbed by the
+        bg_beta/bg_gamma tuner. Returns a nullcontext when disabled.
+        """
+        if self._amp_downstream and str(self.device).startswith("cuda"):
+            return torch.autocast("cuda", dtype=torch.bfloat16)
+        return contextlib.nullcontext()
+
     def _encode(self, x: torch.Tensor) -> torch.Tensor:
         """Single encoder entry point. Runs get_intermediate_layers under optional
         bf16 autocast and returns fp32 features so downstream math stays fp32."""
@@ -494,15 +513,18 @@ class INSID3(nn.Module):
         (passed in, already encoded + debiased).
         """
         C, h, w = ctx["C"], ctx["h"], ctx["w"]
-        candidate_mask = self._candidate_mask(feat_tgt_deb, ctx)
+        with self._downstream_amp():
+            candidate_mask = self._candidate_mask(feat_tgt_deb, ctx)
         if candidate_mask.sum() == 0:
             return self._finalize_mask(candidate_mask, tgt_image)
 
+        # Clustering stays fp32 (no autocast) so the partition is bit-for-bit unchanged.
         feat_tgt_flat = feat_tgt[0].reshape(C, -1).permute(1, 0)
         cluster_labels = agglomerative_clustering(feat_tgt_flat, self.tau).reshape(h, w)
-        return self._aggregate_with_labels(
-            feat_tgt, feat_tgt_deb, tgt_image, ctx, candidate_mask, cluster_labels
-        )
+        with self._downstream_amp():
+            return self._aggregate_with_labels(
+                feat_tgt, feat_tgt_deb, tgt_image, ctx, candidate_mask, cluster_labels
+            )
 
     # ──────── Positional debiasing ────────
 

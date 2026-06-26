@@ -49,6 +49,7 @@ def build_insid3(
     amp_dtype: str = "none",
     backward_matcher: str = "exact",
     cluster_workers: int = 0,
+    amp_downstream: bool = False,
 ):
     encoder = _build_encoder(model_size)
     model = INSID3(
@@ -67,6 +68,7 @@ def build_insid3(
         amp_dtype=amp_dtype,
         backward_matcher=backward_matcher,
         cluster_workers=cluster_workers,
+        amp_downstream=amp_downstream,
     )
     for param in model.parameters():
         param.requires_grad = False
@@ -99,4 +101,5 @@ def build_insid3_from_args(args):
         amp_dtype=getattr(args, 'amp_dtype', 'none'),
         backward_matcher=getattr(args, 'backward_matcher', 'exact'),
         cluster_workers=int(getattr(args, 'cluster_workers', 0)),
+        amp_downstream=bool(getattr(args, 'amp_downstream', False)),
     )
