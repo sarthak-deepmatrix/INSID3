@@ -82,6 +82,14 @@ def get_args_parser() -> argparse.ArgumentParser:
         type=int,
         help="[contrastive] Number of nearest background patches averaged for sim_bg",
     )
+    parser.add_argument(
+        "--backward-matcher",
+        default="exact",
+        choices=["exact", "faiss"],
+        help="Patch-NN search backend: 'exact' (default, brute-force) or 'faiss' "
+             "(GPU IVF-Flat approximate NN). Accelerates the vote backward 1-NN and "
+             "the contrastive top-K background search.",
+    )
 
     # Dataset
     parser.add_argument(

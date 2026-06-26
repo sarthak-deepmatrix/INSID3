@@ -47,6 +47,7 @@ def build_insid3(
     bg_gamma: float = 0.45,
     bg_top_k: int = 10,
     amp_dtype: str = "none",
+    backward_matcher: str = "exact",
 ):
     encoder = _build_encoder(model_size)
     model = INSID3(
@@ -63,6 +64,7 @@ def build_insid3(
         bg_gamma=bg_gamma,
         bg_top_k=bg_top_k,
         amp_dtype=amp_dtype,
+        backward_matcher=backward_matcher,
     )
     for param in model.parameters():
         param.requires_grad = False
@@ -93,4 +95,5 @@ def build_insid3_from_args(args):
         bg_gamma=args.bg_gamma,
         bg_top_k=args.bg_top_k,
         amp_dtype=getattr(args, 'amp_dtype', 'none'),
+        backward_matcher=getattr(args, 'backward_matcher', 'exact'),
     )

@@ -33,6 +33,7 @@ class INSID3(nn.Module):
         bg_gamma: float = 0.45,
         bg_top_k: int = 10,
         amp_dtype: str = "none",
+        backward_matcher: str = "exact",
     ):
         super().__init__()
         self.encoder = encoder
@@ -52,6 +53,9 @@ class INSID3(nn.Module):
         self.bg_beta = bg_beta
         self.bg_gamma = bg_gamma
         self.bg_top_k = bg_top_k
+        if backward_matcher not in ("exact", "faiss"):
+            raise ValueError(f"backward_matcher must be 'exact' or 'faiss', got {backward_matcher!r}")
+        self.backward_matcher = backward_matcher
 
         self.positional_basis = self._build_positional_basis(self.device)
 
@@ -207,14 +211,8 @@ class INSID3(nn.Module):
                 feat_refs_deb, ref_masks, feat_tgt_deb, ref_prototype, h, w
             )
         else:
-            # Compute similarity maps between each reference and the target (debiased space)
-            sim_maps = []
-            for m in range(S):
-                feat_ref_m = feat_refs_deb[:, m]
-                sim_m = torch.einsum('bchw,bcxy->bhwxy', feat_ref_m, feat_tgt_deb)
-                sim_maps.append(sim_m)
             candidate_mask = self._locate_candidates_vote(
-                sim_maps, ref_masks, feat_tgt_deb, ref_prototype, h, w
+                feat_refs_deb, ref_masks, feat_tgt_deb, ref_prototype, h, w
             )
         if candidate_mask.sum() == 0:
             return self._finalize_mask(candidate_mask, tgt_image)
@@ -317,9 +315,21 @@ class INSID3(nn.Module):
 
         ref_prototype = compute_ref_prototype(feat_refs_deb, ref_masks)
 
+        # FAISS: references are fixed across all targets, so build the IVF index
+        # once and reuse it for every tile. Vote needs a per-reference index; the
+        # contrastive path needs a single index over the background bank.
+        ref_indices = None
+        bg_index = None
+        if self.backward_matcher == "faiss":
+            if self.candidate_method == "contrastive":
+                bg_index = self._build_bg_ivf_index(feat_refs_deb.unsqueeze(0), ref_masks)
+            else:
+                ref_indices = self._build_ref_ivf_indices(feat_refs_deb.unsqueeze(0), ref_masks)
+
         return {"S": S, "C": C, "h": h, "w": w,
                 "feat_refs_deb": feat_refs_deb, "ref_masks": ref_masks,
-                "ref_prototype": ref_prototype}
+                "ref_prototype": ref_prototype,
+                "ref_indices": ref_indices, "bg_index": bg_index}
 
     def _segment_with_context(self, feat_tgt: torch.Tensor, feat_tgt_deb: torch.Tensor,
                               tgt_image: torch.Tensor, ctx: dict) -> torch.Tensor:
@@ -335,15 +345,13 @@ class INSID3(nn.Module):
 
         if self.candidate_method == "contrastive":
             candidate_mask = self._locate_candidates_contrastive(
-                feat_refs_deb, ref_masks, feat_tgt_deb, ref_prototype, h, w
+                feat_refs_deb, ref_masks, feat_tgt_deb, ref_prototype, h, w,
+                bg_index=ctx.get("bg_index"),
             )
         else:
-            sim_maps = [
-                torch.einsum('bchw,bcxy->bhwxy', feat_refs_deb[:, m], feat_tgt_deb)
-                for m in range(S)
-            ]
             candidate_mask = self._locate_candidates_vote(
-                sim_maps, ref_masks, feat_tgt_deb, ref_prototype, h, w
+                feat_refs_deb, ref_masks, feat_tgt_deb, ref_prototype, h, w,
+                ref_indices=ctx.get("ref_indices"),
             )
         if candidate_mask.sum() == 0:
             return self._finalize_mask(candidate_mask, tgt_image)
@@ -393,44 +401,24 @@ class INSID3(nn.Module):
 
     # ──────── Candidate localization ────────
 
-    def _locate_candidates_vote(
-        self,
-        sim_maps: list,
-        ref_masks: torch.Tensor,
-        feat_tgt_deb: torch.Tensor,
-        ref_prototype: torch.Tensor,
-        h: int,
-        w: int,
-    ) -> torch.Tensor:
-        """Find candidate target patches via forward and backward matching."""
-        # Forward: positive similarity to aggregated reference prototype
-        sim_fwd = torch.einsum('bchw,cd->bhw', feat_tgt_deb, ref_prototype).squeeze(0)
-        forward_mask = sim_fwd > 0
-        if forward_mask.sum() == 0:
-            forward_mask = sim_fwd > float(torch.quantile(sim_fwd, 0.9))
+    def _build_ref_ivf_indices(self, feat_refs_deb: torch.Tensor, ref_masks: torch.Tensor) -> list:
+        """Build one GPU IVF-Flat index per non-empty reference (faiss backward matcher).
 
-        # Backward: majority-vote over nearest neighbours in each reference
-        votes = torch.zeros((h, w), dtype=torch.int32, device=sim_maps[0].device)
-        k = 0  # Number of references with a non-empty mask (i.e. that can cast a vote)
-        for m, sim_m in enumerate(sim_maps):
+        Empty-mask references get a ``None`` placeholder (they never vote). Reusable
+        across many targets since the reference side is target-independent.
+        """
+        from utils.ann import build_ivf_index
+        indices = []
+        S = feat_refs_deb.shape[1]
+        for m in range(S):
             if ref_masks[m].max() == 0:
-                continue  # Empty mask (negative example): cannot vote, excluded from threshold
-            k += 1
-            sim0 = sim_m[0]  # (Hs, Ws, h, w)
-            Hs, Ws = sim0.shape[:2]
-            sim_t_to_r = sim0.permute(2, 3, 0, 1)  # (h, w, Hs, Ws)
-            best_idx = sim_t_to_r.reshape(h, w, -1).argmax(dim=2)  # (h, w)
-            rows = best_idx // Ws
-            cols = best_idx % Ws
-            ref_mask_m = downsample_mask(ref_masks[m:m+1], Hs, Ws).squeeze(0)  # (Hs, Ws)
-            votes += ref_mask_m[rows, cols].to(torch.int32)
+                indices.append(None)
+                continue
+            feat_ref_m = feat_refs_deb[0, m]  # (C, Hs, Ws)
+            indices.append(build_ivf_index(feat_ref_m.reshape(feat_ref_m.shape[0], -1).T))
+        return indices
 
-        majority_thresh = math.ceil(k / 2)
-        backward_mask = votes >= majority_thresh
-
-        return forward_mask & backward_mask
-
-    def _locate_candidates_contrastive(
+    def _locate_candidates_vote(
         self,
         feat_refs_deb: torch.Tensor,
         ref_masks: torch.Tensor,
@@ -438,19 +426,72 @@ class INSID3(nn.Module):
         ref_prototype: torch.Tensor,
         h: int,
         w: int,
+        ref_indices: list | None = None,
     ) -> torch.Tensor:
-        """Find candidate target patches via soft contrastive thresholding.
+        """Find candidate target patches via forward and backward matching.
 
-        sim_final = sim_pos - bg_beta * sim_bg, thresholded at bg_gamma, where
-        sim_bg is the mean similarity to the top-K nearest patches gathered
-        from empty-mask (negative) reference images.
+        Args:
+            feat_refs_deb: (1, S, C, h, w) debiased reference features.
+            feat_tgt_deb:  (1, C, h, w) debiased target features.
+            ref_indices:   optional prebuilt FAISS indices per reference (faiss mode);
+                           when None they are built on the fly.
         """
-        sim_pos = torch.einsum('bchw,cd->bhw', feat_tgt_deb, ref_prototype).squeeze(0)  # (h, w)
+        # Forward: positive similarity to aggregated reference prototype
+        sim_fwd = torch.einsum('bchw,cd->bhw', feat_tgt_deb, ref_prototype).squeeze(0)
+        forward_mask = sim_fwd > 0
+        if forward_mask.sum() == 0:
+            forward_mask = sim_fwd > float(torch.quantile(sim_fwd, 0.9))
 
-        # Background bank: patches from background regions of all references.
-        # Empty-mask refs contribute all their patches; positive refs contribute
-        # only their mask==0 (background) patches. This ensures sim_bg is
-        # non-zero even when no dedicated empty-mask references are provided.
+        use_faiss = self.backward_matcher == "faiss"
+        if use_faiss:
+            from utils.ann import build_ivf_index, ivf_nearest
+            tgt_flat = feat_tgt_deb[0].reshape(feat_tgt_deb.shape[1], -1).T  # (h*w, C)
+
+        # Backward: majority-vote over nearest neighbours in each reference
+        S = feat_refs_deb.shape[1]
+        votes = torch.zeros((h, w), dtype=torch.int32, device=feat_tgt_deb.device)
+        k = 0  # Number of references with a non-empty mask (i.e. that can cast a vote)
+        for m in range(S):
+            if ref_masks[m].max() == 0:
+                continue  # Empty mask (negative example): cannot vote, excluded from threshold
+            k += 1
+            feat_ref_m = feat_refs_deb[0, m]  # (C, Hs, Ws)
+            Hs, Ws = feat_ref_m.shape[1], feat_ref_m.shape[2]
+            ref_mask_m = downsample_mask(ref_masks[m:m+1], Hs, Ws).squeeze(0)  # (Hs, Ws)
+
+            if use_faiss:
+                index = (ref_indices[m] if ref_indices is not None
+                         else build_ivf_index(feat_ref_m.reshape(feat_ref_m.shape[0], -1).T))
+                best_idx = ivf_nearest(index, tgt_flat).reshape(h, w)  # (h, w), may hold -1
+                valid = best_idx >= 0
+                rows = torch.zeros_like(best_idx)
+                cols = torch.zeros_like(best_idx)
+                rows[valid] = best_idx[valid] // Ws
+                cols[valid] = best_idx[valid] % Ws
+                vote_m = ref_mask_m[rows, cols].to(torch.int32)
+                vote_m[~valid] = 0  # IVF misses cast no vote
+                votes += vote_m
+            else:
+                # Exact: full cosine-similarity tensor, argmax over the reference grid
+                sim0 = torch.einsum('chw,cxy->hwxy', feat_ref_m, feat_tgt_deb[0])  # (Hs, Ws, h, w)
+                sim_t_to_r = sim0.permute(2, 3, 0, 1)  # (h, w, Hs, Ws)
+                best_idx = sim_t_to_r.reshape(h, w, -1).argmax(dim=2)  # (h, w)
+                rows = best_idx // Ws
+                cols = best_idx % Ws
+                votes += ref_mask_m[rows, cols].to(torch.int32)
+
+        majority_thresh = math.ceil(k / 2)
+        backward_mask = votes >= majority_thresh
+
+        return forward_mask & backward_mask
+
+    def _build_bg_bank(self, feat_refs_deb: torch.Tensor, ref_masks: torch.Tensor) -> torch.Tensor | None:
+        """Concatenate background patches across references → (N_bg, C), or None.
+
+        Empty-mask refs contribute all their patches; positive refs contribute only
+        their mask==0 (background) patches. Target-independent, so the result (and a
+        FAISS index over it) can be built once and reused across many targets.
+        """
         S = feat_refs_deb.shape[1]
         C_feat = feat_refs_deb.shape[2]
         bg_feats = []
@@ -464,14 +505,51 @@ class INSID3(nn.Module):
                 bg_patches = feat_m[:, ~fg_mask_m]  # (C, N_bg_m)
                 if bg_patches.shape[1] > 0:
                     bg_feats.append(bg_patches.T)  # (N_bg_m, C)
+        return torch.cat(bg_feats, dim=0) if bg_feats else None
 
-        if bg_feats:
-            bg_bank = torch.cat(bg_feats, dim=0)  # (N_bg, C)
-            tgt_flat = feat_tgt_deb[0].reshape(feat_tgt_deb.shape[1], -1).T  # (h*w, C)
-            k = min(self.bg_top_k, bg_bank.shape[0])
-            sim_bg = (tgt_flat @ bg_bank.T).topk(k, dim=1).values.mean(dim=1).reshape(h, w)
+    def _build_bg_ivf_index(self, feat_refs_deb: torch.Tensor, ref_masks: torch.Tensor):
+        """Build a GPU IVF-Flat index over the background bank (faiss contrastive)."""
+        from utils.ann import build_ivf_index
+        bg_bank = self._build_bg_bank(feat_refs_deb, ref_masks)
+        return build_ivf_index(bg_bank) if bg_bank is not None else None
+
+    def _locate_candidates_contrastive(
+        self,
+        feat_refs_deb: torch.Tensor,
+        ref_masks: torch.Tensor,
+        feat_tgt_deb: torch.Tensor,
+        ref_prototype: torch.Tensor,
+        h: int,
+        w: int,
+        bg_index=None,
+    ) -> torch.Tensor:
+        """Find candidate target patches via soft contrastive thresholding.
+
+        sim_final = sim_pos - bg_beta * sim_bg, thresholded at bg_gamma, where
+        sim_bg is the mean similarity to the top-K nearest background patches.
+        With backward_matcher == "faiss" the top-K search uses GPU IVF-Flat ANN
+        instead of the brute-force matmul; bg_index, when supplied, is a prebuilt
+        index over the (target-independent) background bank.
+        """
+        sim_pos = torch.einsum('bchw,cd->bhw', feat_tgt_deb, ref_prototype).squeeze(0)  # (h, w)
+        tgt_flat = feat_tgt_deb[0].reshape(feat_tgt_deb.shape[1], -1).T  # (h*w, C)
+
+        if self.backward_matcher == "faiss":
+            from utils.ann import ivf_topk_mean
+            if bg_index is None:
+                bg_index = self._build_bg_ivf_index(feat_refs_deb, ref_masks)
+            if bg_index is not None:
+                k = min(self.bg_top_k, bg_index.ntotal)
+                sim_bg = ivf_topk_mean(bg_index, tgt_flat, k).reshape(h, w)
+            else:
+                sim_bg = torch.zeros_like(sim_pos)
         else:
-            sim_bg = torch.zeros_like(sim_pos)
+            bg_bank = self._build_bg_bank(feat_refs_deb, ref_masks)  # (N_bg, C) or None
+            if bg_bank is not None:
+                k = min(self.bg_top_k, bg_bank.shape[0])
+                sim_bg = (tgt_flat @ bg_bank.T).topk(k, dim=1).values.mean(dim=1).reshape(h, w)
+            else:
+                sim_bg = torch.zeros_like(sim_pos)
 
         sim_final = sim_pos - self.bg_beta * sim_bg
         candidate_mask = sim_final > self.bg_gamma
