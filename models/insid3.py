@@ -3,12 +3,25 @@
 from __future__ import annotations
 
 import os
+import contextlib
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import einops
 import math
 from PIL import Image
+
+# Optional per-phase timing. profiling lives in the *project* utils (merged onto this
+# package's path by segment_pipeline); absent when INSID3 runs standalone → no-op.
+try:
+    from utils import profiling as _prof
+except Exception:  # noqa: BLE001
+    _prof = None
+
+
+def _phase(name: str):
+    """Time a pipeline step into the profiler's phase breakdown (no-op if unavailable)."""
+    return _prof.phase(name) if _prof is not None else contextlib.nullcontext()
 
 from utils.clustering import (
     agglomerative_clustering,
@@ -198,24 +211,28 @@ class INSID3(nn.Module):
         per-tile distance matmuls are the GPU's only work for this chunk.
         """
         C = ctx["C"]
-        tens, sizes = [], []
-        for t in targets:
-            img_t, size = load_image(t, self._transform, self.device)  # (1, C, H, W)
-            tens.append(img_t)
-            sizes.append(size)
-        x = torch.cat(tens, dim=0)                                     # (n, C, H, W)
-        feats = F.normalize(self._extract_features_2d(x), p=2, dim=1)  # (n, C, h, w)
-        feats_deb = self._debias_2d(feats)
+        with _phase("load"):
+            tens, sizes = [], []
+            for t in targets:
+                img_t, size = load_image(t, self._transform, self.device)  # (1, C, H, W)
+                tens.append(img_t)
+                sizes.append(size)
+            x = torch.cat(tens, dim=0)                                     # (n, C, H, W)
+        with _phase("encode"):                                            # feature extraction (GPU)
+            feats = F.normalize(self._extract_features_2d(x), p=2, dim=1)  # (n, C, h, w)
+            feats_deb = self._debias_2d(feats)
 
         n_chunk = len(tens)
-        cand_masks = [self._candidate_mask(feats_deb[i:i + 1], ctx) for i in range(n_chunk)]
-        dists, ns, to_cluster = [None] * n_chunk, [0] * n_chunk, []
-        for i in range(n_chunk):
-            if cand_masks[i].sum() == 0:
-                continue  # no candidates → no clustering needed (finalized empty below)
-            feat_flat = feats[i].reshape(C, -1).permute(1, 0)
-            dists[i], ns[i] = cosine_distance_cpu(feat_flat)
-            to_cluster.append(i)
+        with _phase("candidate"):                                         # forward/backward match
+            cand_masks = [self._candidate_mask(feats_deb[i:i + 1], ctx) for i in range(n_chunk)]
+        with _phase("distance"):                                          # cosine matrix + H2D copy
+            dists, ns, to_cluster = [None] * n_chunk, [0] * n_chunk, []
+            for i in range(n_chunk):
+                if cand_masks[i].sum() == 0:
+                    continue  # no candidates → no clustering needed (finalized empty below)
+                feat_flat = feats[i].reshape(C, -1).permute(1, 0)
+                dists[i], ns[i] = cosine_distance_cpu(feat_flat)
+                to_cluster.append(i)
         return {"targets": targets, "tensors": tens, "sizes": sizes,
                 "feats": feats, "feats_deb": feats_deb, "cand_masks": cand_masks,
                 "dists": dists, "ns": ns, "to_cluster": to_cluster}
@@ -229,24 +246,27 @@ class INSID3(nn.Module):
         """
         workers = self._cluster_workers or min(max(1, batch_size), os.cpu_count() or 1)
         sub = [(state["dists"][i], state["ns"][i]) for i in state["to_cluster"]]
-        return submit_linkage(sub, self.tau, workers)
+        with _phase("cluster_submit", device=False):  # parent-side condense + dispatch
+            return submit_linkage(sub, self.tau, workers)
 
     def _finalize_chunk(self, state: dict, handle, ctx: dict) -> list:
         """Phase 3 (GPU): resolve labels, then prototypes + aggregation + finalize per tile."""
-        labels_np = dict(zip(state["to_cluster"], handle.result()))
+        with _phase("cluster_wait", device=False):  # block on the pool (CPU long pole)
+            labels_np = dict(zip(state["to_cluster"], handle.result()))
         feats, feats_deb = state["feats"], state["feats_deb"]
         cand_masks, tensors, sizes = state["cand_masks"], state["tensors"], state["sizes"]
         _, _, h, w = feats_deb.shape
         masks = []
-        for i in range(len(tensors)):
-            self._orig_tgt_size = sizes[i]  # _finalize_mask resizes to the per-target size
-            if cand_masks[i].sum() == 0:
-                masks.append(self._finalize_mask(cand_masks[i], tensors[i]))
-                continue
-            cluster_labels = torch.from_numpy(labels_np[i]).long().to(self.device).reshape(h, w)
-            masks.append(self._aggregate_with_labels(
-                feats[i:i + 1], feats_deb[i:i + 1], tensors[i], ctx, cand_masks[i], cluster_labels
-            ))
+        with _phase("finalize"):  # prototypes + aggregation + upsample/CRF (GPU)
+            for i in range(len(tensors)):
+                self._orig_tgt_size = sizes[i]  # _finalize_mask resizes to the per-target size
+                if cand_masks[i].sum() == 0:
+                    masks.append(self._finalize_mask(cand_masks[i], tensors[i]))
+                    continue
+                cluster_labels = torch.from_numpy(labels_np[i]).long().to(self.device).reshape(h, w)
+                masks.append(self._aggregate_with_labels(
+                    feats[i:i + 1], feats_deb[i:i + 1], tensors[i], ctx, cand_masks[i], cluster_labels
+                ))
         return masks
 
     def build_reference_context(self) -> dict:
