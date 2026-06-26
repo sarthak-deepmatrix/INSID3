@@ -597,7 +597,8 @@ class INSID3(nn.Module):
         sim_fwd = torch.einsum('bchw,cd->bhw', feat_tgt_deb, ref_prototype).squeeze(0)
         forward_mask = sim_fwd > 0
         if forward_mask.sum() == 0:
-            forward_mask = sim_fwd > float(torch.quantile(sim_fwd, 0.9))
+            # quantile() rejects bf16 (autocast/amp_downstream), so compute it in fp32.
+            forward_mask = sim_fwd > float(torch.quantile(sim_fwd.float(), 0.9))
 
         use_faiss = self.backward_matcher == "faiss"
         if use_faiss:
@@ -711,7 +712,8 @@ class INSID3(nn.Module):
         sim_final = sim_pos - self.bg_beta * sim_bg
         candidate_mask = sim_final > self.bg_gamma
         if candidate_mask.sum() == 0:
-            candidate_mask = sim_final > float(torch.quantile(sim_final, 0.9))
+            # quantile() rejects bf16 (autocast/amp_downstream), so compute it in fp32.
+            candidate_mask = sim_final > float(torch.quantile(sim_final.float(), 0.9))
         return candidate_mask
 
     # ──────── Seed selection and cluster aggregation ────────
