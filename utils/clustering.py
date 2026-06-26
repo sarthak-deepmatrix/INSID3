@@ -9,7 +9,6 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from scipy.cluster.hierarchy import fcluster, linkage
-from scipy.spatial.distance import squareform
 
 from _linkage_worker import linkage_from_condensed  # bare top-level: spawn-child importable
 from utils.data import downsample_mask
@@ -18,35 +17,41 @@ logger = logging.getLogger("insid3.clustering")
 
 
 def cosine_distance_cpu(X: torch.Tensor) -> "tuple[np.ndarray | None, int]":
-    """GPU cosine-distance matrix → host numpy (the device-touching half of clustering).
+    """GPU cosine-distance → host *condensed* upper triangle (device-touching half).
 
-    Computes the (N, N) cosine-distance matrix on-device, then copies it to the host.
-    This is the only part of agglomerative clustering that touches CUDA, so it must run
-    on the thread that owns the stream; the returned array feeds ``linkage_labels`` which
-    is pure CPU and safe to run in a worker thread.
+    Computes the (N, N) cosine-distance matrix on-device but transfers only its condensed
+    upper triangle (length N*(N-1)/2) to the host — exactly scipy's condensed-distance
+    layout, so it feeds ``linkage`` directly with no host-side ``squareform``. This halves
+    the D2H copy (N²→N²/2 floats) and removes the single-threaded ``squareform`` that
+    otherwise pinned the main thread, at zero cost to the partition (identical input bytes,
+    identical clustering). The gather is in row-major (i<j) order, matching scipy.
+    This is the only part of agglomerative clustering that touches CUDA, so it must run on
+    the thread that owns the stream; the returned array feeds the pure-CPU ``linkage``.
 
     Returns:
-        (D, n) where ``D`` is the (N, N) float distance matrix on the host (or ``None``
-        when ``N <= 1``, i.e. nothing to cluster) and ``n`` is the patch count.
+        (cond, n) where ``cond`` is the 1-D condensed distance array on the host (or
+        ``None`` when ``N <= 1``, i.e. nothing to cluster) and ``n`` is the patch count.
     """
     n = X.shape[0]
     if n <= 1:
         return None, n
     S = (X @ X.T).clamp(-1, 1)
-    return (1.0 - S).cpu().numpy(), n
+    iu = torch.triu_indices(n, n, offset=1, device=S.device)  # row-major upper triangle
+    cond = (1.0 - S)[iu[0], iu[1]]                             # condensed, scipy-ordered
+    return cond.cpu().numpy(), n
 
 
-def linkage_labels(D: "np.ndarray | None", n: int, tau: float) -> np.ndarray:
-    """Average-linkage partition from a host distance matrix (pure CPU, GIL-released).
+def linkage_labels(cond: "np.ndarray | None", n: int, tau: float) -> np.ndarray:
+    """Average-linkage partition from a host *condensed* distance array (pure CPU, GIL-released).
 
-    ``squareform``/``linkage``/``fcluster`` are all C routines that release the GIL, so
-    calling this from a ``ThreadPoolExecutor`` runs many tiles' linkages concurrently on
-    separate cores — the win that hides the per-tile clustering stall behind the GPU.
-    Returns 0-based contiguous labels (callers use ``labels.max()+1`` as K).
+    ``linkage``/``fcluster`` are C routines that release the GIL, so calling this from a
+    ``ThreadPoolExecutor`` runs many tiles' linkages concurrently on separate cores — the
+    win that hides the per-tile clustering stall behind the GPU. ``cond`` already arrives
+    condensed from :func:`cosine_distance_cpu` (built on-device), so there is no host-side
+    ``squareform``. Returns 0-based contiguous labels (callers use ``labels.max()+1`` as K).
     """
-    if D is None:
+    if cond is None:
         return np.zeros(n, dtype=np.int64)
-    cond = squareform(D, checks=False)                                  # condensed upper triangle
     Z = linkage(cond, method='average')                                # nn-chain, O(N^2)
     return fcluster(Z, t=float(1.0 - tau), criterion='distance') - 1   # 1..K -> 0..K-1
 
@@ -125,22 +130,23 @@ class LinkageHandle:
 def submit_linkage(dists: list, tau: float, workers: int) -> LinkageHandle:
     """Dispatch per-tile linkage to the pool and return a :class:`LinkageHandle` at once.
 
-    Condensing happens parent-side (halves the pickled payload vs a full square matrix).
-    n<=1 tiles are filled inline. With no pool (workers<=1 / daemonic / unavailable) the
-    work runs eagerly and the handle resolves immediately — same result, no overlap.
+    Each ``dists`` entry is already condensed on-device by :func:`cosine_distance_cpu`, so
+    the pickled payload is the half-size condensed array and no host ``squareform`` runs on
+    the main thread. n<=1 tiles are filled inline. With no pool (workers<=1 / daemonic /
+    unavailable) the work runs eagerly and the handle resolves immediately — same result.
     """
     pool = _get_linkage_pool(workers)
     out: list = [None] * len(dists)
     if pool is None:
-        for i, (D, n) in enumerate(dists):
-            out[i] = linkage_labels(D, n, tau)
+        for i, (cond, n) in enumerate(dists):
+            out[i] = linkage_labels(cond, n, tau)
         return LinkageHandle(out, [])
     pending = []
-    for i, (D, n) in enumerate(dists):
-        if D is None:
+    for i, (cond, n) in enumerate(dists):
+        if cond is None:
             out[i] = np.zeros(n, dtype=np.int64)
         else:
-            pending.append((i, pool.submit(linkage_from_condensed, (squareform(D, checks=False), tau))))
+            pending.append((i, pool.submit(linkage_from_condensed, (cond, tau))))
     return LinkageHandle(out, pending)
 
 
@@ -151,8 +157,8 @@ def parallel_linkage_labels(dists: list, tau: float, workers: int) -> list:
     non-pipelined batched path. See :func:`submit_linkage` for the overlapping variant.
 
     Args:
-        dists: list of ``(D, n)`` from :func:`cosine_distance_cpu` — ``D`` the (N, N) host
-            distance matrix (or None when n<=1).
+        dists: list of ``(cond, n)`` from :func:`cosine_distance_cpu` — ``cond`` the host
+            condensed distance array (or None when n<=1).
         tau: similarity threshold.
         workers: pool size; <=1 (or a daemonic/unavailable pool) clusters serially.
 

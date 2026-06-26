@@ -3,6 +3,8 @@
 import argparse
 import json
 import os
+import queue
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -153,15 +155,31 @@ def iter_prediction_batches_pipelined(
     batch_size: int = 8,
     num_workers: int = 0,
     pipeline_depth: int = 2,
+    gpu_worker_thread: bool = True,
+    prefetch_chunks: int = 2,
 ):
-    """Yield (paths, images, masks) per batch, pipelined (Tier 2).
+    """Yield (paths, images, masks) per batch, pipelined (Tier 2 / 3-stage).
 
-    Like iter_prediction_batches, but instead of clustering each chunk to completion before
-    encoding the next, it drives model.segment_stream: references are encoded ONCE, tiles are
-    decoded ahead on a thread pool, and each chunk's linkages are submitted to the clustering
-    process pool while the GPU encodes later chunks — overlapping the (CPU-bound) clustering
-    with the (GPU-bound) encode. Falls back to no overlap automatically where the pool is
-    unavailable (e.g. a daemonic parallel_infer worker). Output order matches the input.
+    References are encoded ONCE and each chunk's linkages are submitted to the clustering
+    process pool while the GPU encodes later chunks (segment_stream / Tier 2). Output order
+    matches the input.
+
+    With ``gpu_worker_thread`` (default) this runs a **3-stage producer/consumer** so the GPU
+    is never idle waiting on CPU work:
+
+        Stage 0  decode thread  — decodes each chunk's tiles, running ``prefetch_chunks``
+                                  ahead of the GPU, into a bounded queue.
+        Stage 1  GPU thread     — the ONLY thread that touches CUDA: pulls decoded chunks,
+                                  runs encode → submit-clustering → finalize (segment_stream),
+                                  moves finished masks to host, and hands them off. It never
+                                  decodes images or writes PNGs, so it just launches kernels
+                                  back-to-back.
+        Stage 2  this generator — yields results to the caller, which saves masks; because
+                                  saving is off the GPU thread it overlaps the next encode.
+
+    Bounded queues give backpressure (decode can't outrun RAM; the GPU can't outrun the
+    saver) without ever blocking the GPU thread on I/O. ``gpu_worker_thread=False`` keeps the
+    older single-thread pipeline (decode and save share the GPU thread) for A/B comparison.
     """
     references = [(load_image(p), load_mask(m)) for p, m in ref_pairs]
     for ref_image, ref_mask in references:
@@ -170,20 +188,80 @@ def iter_prediction_batches_pipelined(
 
     bs = max(1, batch_size)
     chunk_paths = [target_paths[i:i + bs] for i in range(0, len(target_paths), bs)]
+    decode_workers = max(1, num_workers)
 
-    with torch.no_grad(), ThreadPoolExecutor(max_workers=max(1, num_workers)) as executor:
-        def decoded_chunks():
-            # Decode each chunk's tiles in parallel, one chunk ahead of the GPU. The
-            # bounded handoff (segment_stream keeps pipeline_depth chunks in flight) caps
-            # how far decode/encode run ahead of clustering.
+    # ── Single-thread fallback: decode + encode + cluster + finalize + (caller) save all on
+    # this thread. Kept for A/B against the 3-stage path below.
+    if not gpu_worker_thread:
+        with torch.no_grad(), ThreadPoolExecutor(max_workers=decode_workers) as executor:
+            def decoded_chunks():
+                for cp in chunk_paths:
+                    yield list(executor.map(load_image, cp))
+            stream = model.segment_stream(decoded_chunks(), ctx,
+                                          pipeline_depth=pipeline_depth, batch_size=bs)
+            for cp, (chunk_imgs, masks) in zip(chunk_paths, stream):
+                yield cp, chunk_imgs, masks
+        model.reset_state()
+        return
+
+    # ── 3-stage pipeline ──────────────────────────────────────────────────────────────────
+    SENTINEL = object()
+    decode_q: queue.Queue = queue.Queue(maxsize=max(1, prefetch_chunks))   # decoded chunks
+    out_q: queue.Queue = queue.Queue(maxsize=max(1, pipeline_depth + 1))   # finished masks
+    errbox: dict = {}
+    decode_pool = ThreadPoolExecutor(max_workers=decode_workers)
+
+    def decode_loop():
+        # Stage 0: decode prefetch_chunks ahead of the GPU. The bounded queue blocks HERE
+        # (not the GPU thread) once the GPU falls behind.
+        try:
             for cp in chunk_paths:
-                yield list(executor.map(load_image, cp))
+                decode_q.put(list(decode_pool.map(load_image, cp)))
+        except Exception as e:  # noqa: BLE001 — surface to the consumer, don't hang
+            errbox["decode"] = e
+        finally:
+            decode_q.put(SENTINEL)
 
-        stream = model.segment_stream(decoded_chunks(), ctx,
-                                      pipeline_depth=pipeline_depth, batch_size=bs)
-        for cp, (chunk_imgs, masks) in zip(chunk_paths, stream):
-            yield cp, chunk_imgs, masks
-    model.reset_state()
+    def chunk_iter():
+        while True:
+            item = decode_q.get()
+            if item is SENTINEL:
+                return
+            yield item
+
+    def gpu_loop():
+        # Stage 1: the only CUDA-touching thread. Masks are pulled to host here so the saver
+        # (Stage 2, caller's thread) never touches CUDA and never stalls the GPU.
+        try:
+            with torch.no_grad():
+                stream = model.segment_stream(chunk_iter(), ctx,
+                                              pipeline_depth=pipeline_depth, batch_size=bs)
+                for cp, (chunk_imgs, masks) in zip(chunk_paths, stream):
+                    out_q.put((cp, chunk_imgs, [m.cpu() for m in masks]))
+        except Exception as e:  # noqa: BLE001
+            errbox["gpu"] = e
+        finally:
+            out_q.put(SENTINEL)
+
+    dec_t = threading.Thread(target=decode_loop, name="insid3-decode", daemon=True)
+    gpu_t = threading.Thread(target=gpu_loop, name="insid3-gpu", daemon=True)
+    dec_t.start()
+    gpu_t.start()
+    try:
+        while True:
+            item = out_q.get()
+            if item is SENTINEL:
+                break
+            yield item
+        if "gpu" in errbox:
+            raise errbox["gpu"]
+        if "decode" in errbox:
+            raise errbox["decode"]
+    finally:
+        gpu_t.join(timeout=1.0)
+        dec_t.join(timeout=1.0)
+        decode_pool.shutdown(wait=False)
+        model.reset_state()
 
 
 def main(args: argparse.Namespace):
