@@ -8,12 +8,14 @@ _HUB_NAMES = {
     "small": "dinov3_vits16",
     "base": "dinov3_vitb16",
     "large": "dinov3_vitl16",
+    "cell_tower": "dinov3_vitl16",
 }
 
 _WEIGHTS = {
     "small": "pretrain/dinov3_vits16_pretrain_lvd1689m-08c60483.pth",
     "base": "pretrain/dinov3_vitb16_pretrain_lvd1689m-73cec8be.pth",
     "large": "dinov3-models/dinov3_vitl16_pretrain_sat493m-eadcf0ff.pth",
+    "cell-tower":"models/dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth",
 }
 
 
