@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import contextlib
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -33,6 +34,7 @@ from utils.clustering import (
 from utils.data import build_transform, downsample_mask, load_image, load_mask
 from utils.keypoints import kernel_softargmax_get_matches_logits, rescale_points
 from utils.refinement import upsample_mask, init_crf, crf_refine
+from utils import insid3_logging
 
 
 class INSID3(nn.Module):
@@ -86,6 +88,11 @@ class INSID3(nn.Module):
         self.bg_beta = bg_beta
         self.bg_gamma = bg_gamma
         self.bg_top_k = bg_top_k
+        # HITL-BO-tuned optima for the current interaction, if any. The tuning
+        # harness may set these before segmenting; they are only read by the
+        # INSID3_LOG diagnostic logger (written as gamma_bo/beta_bo, else null).
+        self.bg_gamma_bo: float | None = None
+        self.bg_beta_bo: float | None = None
         if backward_matcher not in ("exact", "faiss"):
             raise ValueError(f"backward_matcher must be 'exact' or 'faiss', got {backward_matcher!r}")
         self.backward_matcher = backward_matcher
@@ -665,6 +672,26 @@ class INSID3(nn.Module):
                     bg_feats.append(bg_patches.T)  # (N_bg_m, C)
         return torch.cat(bg_feats, dim=0) if bg_feats else None
 
+    def _build_fg_bank(self, feat_refs_deb: torch.Tensor, ref_masks: torch.Tensor) -> torch.Tensor | None:
+        """Concatenate FOREGROUND patches across references → (N_fg, C), or None.
+
+        Mirror of _build_bg_bank on the mask==1 side. Not used by the scoring
+        rule itself — only by the INSID3_LOG diagnostic logger, which records
+        each target's top-K similarities to both banks.
+        """
+        S = feat_refs_deb.shape[1]
+        fg_feats = []
+        for m in range(S):
+            if ref_masks[m].max() == 0:
+                continue  # empty mask: no foreground to contribute
+            feat_m = feat_refs_deb[0, m]  # (C, Hs, Ws)
+            Hs, Ws = feat_m.shape[1], feat_m.shape[2]
+            fg_mask_m = downsample_mask(ref_masks[m:m+1], Hs, Ws)  # (Hs, Ws) bool
+            fg_patches = feat_m[:, fg_mask_m]  # (C, N_fg_m)
+            if fg_patches.shape[1] > 0:
+                fg_feats.append(fg_patches.T)  # (N_fg_m, C)
+        return torch.cat(fg_feats, dim=0) if fg_feats else None
+
     def _build_bg_ivf_index(self, feat_refs_deb: torch.Tensor, ref_masks: torch.Tensor):
         """Build a GPU IVF-Flat index over the background bank (faiss contrastive)."""
         from utils.ann import build_ivf_index
@@ -692,6 +719,10 @@ class INSID3(nn.Module):
         sim_pos = torch.einsum('bchw,cd->bhw', feat_tgt_deb, ref_prototype).squeeze(0)  # (h, w)
         tgt_flat = feat_tgt_deb[0].reshape(feat_tgt_deb.shape[1], -1).T  # (h*w, C)
 
+        log_on = insid3_logging.enabled()  # INSID3_LOG=1; default off → this if is the only cost
+        topk_bg_log = None  # (T, ≥Kb) on-device, exact path only; faiss logs recompute exactly
+        bg_bank = None
+
         if self.backward_matcher == "faiss":
             from utils.ann import ivf_topk_mean
             if bg_index is None:
@@ -705,7 +736,15 @@ class INSID3(nn.Module):
             bg_bank = self._build_bg_bank(feat_refs_deb, ref_masks)  # (N_bg, C) or None
             if bg_bank is not None:
                 k = min(self.bg_top_k, bg_bank.shape[0])
-                sim_bg = (tgt_flat @ bg_bank.T).topk(k, dim=1).values.mean(dim=1).reshape(h, w)
+                if log_on:
+                    # One topk over the same matmul keeps the decision's top-k and the
+                    # logged top-32 literally the same tensor (values sorted desc, so
+                    # [:, :k].mean equals the untouched path bit-for-bit).
+                    k_keep = min(max(k, insid3_logging.TOP_K_LOG), bg_bank.shape[0])
+                    topk_bg_log = (tgt_flat @ bg_bank.T).topk(k_keep, dim=1).values
+                    sim_bg = topk_bg_log[:, :k].mean(dim=1).reshape(h, w)
+                else:
+                    sim_bg = (tgt_flat @ bg_bank.T).topk(k, dim=1).values.mean(dim=1).reshape(h, w)
             else:
                 sim_bg = torch.zeros_like(sim_pos)
 
@@ -714,7 +753,104 @@ class INSID3(nn.Module):
         if candidate_mask.sum() == 0:
             # quantile() rejects bf16 (autocast/amp_downstream), so compute it in fp32.
             candidate_mask = sim_final > float(torch.quantile(sim_final.float(), 0.9))
+
+        if log_on:
+            # Pure side effect: nothing below touches the returned mask.
+            try:
+                self._log_voting_diagnostics(
+                    feat_refs_deb, ref_masks, tgt_flat, sim_pos, sim_bg,
+                    topk_bg_log, bg_bank, bg_index,
+                )
+            except Exception:  # noqa: BLE001 — logging must never fail the request
+                insid3_logging.logger.exception("insid3 voting-diagnostics capture failed")
         return candidate_mask
+
+    def _log_voting_diagnostics(
+        self,
+        feat_refs_deb: torch.Tensor,
+        ref_masks: torch.Tensor,
+        tgt_flat: torch.Tensor,
+        sim_pos: torch.Tensor,
+        sim_bg: torch.Tensor,
+        topk_bg_log: torch.Tensor | None,
+        bg_bank: torch.Tensor | None,
+        bg_index,
+    ) -> None:
+        """INSID3_LOG capture for _locate_candidates_contrastive (see insid3_logging).
+
+        Per target patch (T = h*w): pos_sim as used for the decision, top-32
+        similarities to the foreground and background banks (NaN-padded when a
+        bank has fewer entries), the decision's avg-topK bg term (bg_sim_used,
+        exact even under the faiss matcher where topk_bg_sims is recomputed
+        brute-force), and label = -1 (no accepted mask exists at scoring time;
+        attach later via insid3_logging.attach_label). Top-K selection stays
+        on-device; only (T, 32) slices move to host.
+        """
+        import hashlib
+
+        K = insid3_logging.TOP_K_LOG
+        T = tgt_flat.shape[0]
+
+        if topk_bg_log is None:  # faiss decision path: log exact top-K brute-force
+            if bg_bank is None:
+                bg_bank = self._build_bg_bank(feat_refs_deb, ref_masks)
+            if bg_bank is not None:
+                topk_bg_log = (tgt_flat @ bg_bank.T).topk(min(K, bg_bank.shape[0]), dim=1).values
+
+        fg_bank = self._build_fg_bank(feat_refs_deb, ref_masks)
+        topk_fg_log = None
+        if fg_bank is not None:
+            topk_fg_log = (tgt_flat @ fg_bank.T).topk(min(K, fg_bank.shape[0]), dim=1).values
+
+        def pad_k(vals: torch.Tensor | None) -> np.ndarray:
+            out = np.full((T, K), np.nan, dtype=np.float32)
+            if vals is not None:
+                kv = min(K, vals.shape[1])
+                out[:, :kv] = vals[:, :kv].detach().float().cpu().numpy()
+            return out
+
+        pos_np = sim_pos.detach().float().cpu().numpy().reshape(-1).astype(np.float32)
+        arrays = {
+            "pos_sim": pos_np,
+            "topk_fg_sims": pad_k(topk_fg_log),
+            "topk_bg_sims": pad_k(topk_bg_log),
+            # No accepted mask exists at scoring time; -1 = unknown (see docstring).
+            "label": np.full(T, -1, dtype=np.int8),
+            # The exact avg-topK term the decision used (matters under faiss ANN).
+            "bg_sim_used": sim_bg.detach().float().cpu().numpy().reshape(-1).astype(np.float32),
+        }
+
+        n_bg_pool = 0
+        if bg_bank is not None:
+            n_bg_pool = int(bg_bank.shape[0])
+        elif bg_index is not None:
+            n_bg_pool = int(bg_index.ntotal)
+
+        S = feat_refs_deb.shape[1]
+        n_valid = sum(int(ref_masks[m].max() > 0) for m in range(S))
+        h, w = sim_pos.shape
+        meta = {
+            "interaction_id": insid3_logging.new_interaction_id(),
+            "n_fg_refs_valid": n_valid,
+            "n_fg_refs_total": int(S),
+            "n_bg_pool": n_bg_pool,
+            "feature_dim": int(tgt_flat.shape[1]),
+            # Opaque content hash of the decision's pos_sim map — not a path/URL.
+            "image_id": hashlib.sha1(pos_np.tobytes()).hexdigest()[:16],
+            "gamma_used": float(self.bg_gamma),
+            "beta_used": float(self.bg_beta),
+            "gamma_bo": None if self.bg_gamma_bo is None else float(self.bg_gamma_bo),
+            "beta_bo": None if self.bg_beta_bo is None else float(self.bg_beta_bo),
+            # Extras for offline bookkeeping (supersets of the required schema).
+            "n_targets": int(T),
+            "feat_h": int(h),
+            "feat_w": int(w),
+            "kf_valid": 0 if fg_bank is None else min(K, int(fg_bank.shape[0])),
+            "kb_valid": 0 if topk_bg_log is None else min(K, int(topk_bg_log.shape[1])),
+            "bg_top_k_used": int(self.bg_top_k),
+            "backward_matcher": self.backward_matcher,
+        }
+        insid3_logging.log_interaction(arrays, meta)
 
     # ──────── Seed selection and cluster aggregation ────────
 
