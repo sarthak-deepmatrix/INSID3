@@ -83,6 +83,14 @@ def get_args_parser() -> argparse.ArgumentParser:
         help="[contrastive] Number of nearest background patches averaged for sim_bg",
     )
     parser.add_argument(
+        "--voting-method",
+        default="fixed",
+        choices=["fixed", "auto", "gmm", "triangle", "kde", "ki", "otsu"],
+        help="[contrastive] Threshold strategy on S = sim_pos - sim_bg: 'fixed' "
+             "(default, legacy bg_gamma cutoff) or an unsupervised per-interaction "
+             "adaptive threshold (auto/gmm/triangle/kde/ki/otsu).",
+    )
+    parser.add_argument(
         "--backward-matcher",
         default="exact",
         choices=["exact", "faiss"],

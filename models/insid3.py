@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import contextlib
+import logging
 import numpy as np
 import torch
 import torch.nn as nn
@@ -36,6 +37,8 @@ from utils.keypoints import kernel_softargmax_get_matches_logits, rescale_points
 from utils.refinement import upsample_mask, init_crf, crf_refine
 from utils import insid3_logging
 
+logger = logging.getLogger(__name__)
+
 
 class INSID3(nn.Module):
     """Training-free in-context segmentation using a frozen DINOv3 encoder."""
@@ -54,6 +57,7 @@ class INSID3(nn.Module):
         bg_beta: float = 0.30,
         bg_gamma: float = 0.45,
         bg_top_k: int = 10,
+        voting_method: str = "fixed",
         amp_dtype: str = "none",
         backward_matcher: str = "exact",
         cluster_workers: int = 0,
@@ -88,6 +92,17 @@ class INSID3(nn.Module):
         self.bg_beta = bg_beta
         self.bg_gamma = bg_gamma
         self.bg_top_k = bg_top_k
+        # Thresholding strategy for the contrastive score S = sim_pos - sim_bg.
+        # "fixed" = legacy bg_gamma cutoff (byte-identical to prod); the adaptive
+        # values (auto/gmm/triangle/kde/ki/otsu) are dispatched via
+        # adaptive_threshold.segment_scores. Mutable so the preview app can toggle
+        # it live like bg_beta/bg_gamma without a rebuild.
+        from models.adaptive_threshold import VALID_METHODS as _ADAPTIVE_METHODS
+        _voting_methods = ("fixed", *_ADAPTIVE_METHODS)
+        if voting_method not in _voting_methods:
+            raise ValueError(
+                f"voting_method must be one of {list(_voting_methods)}, got {voting_method!r}")
+        self.voting_method = voting_method
         # HITL-BO-tuned optima for the current interaction, if any. The tuning
         # harness may set these before segmenting; they are only read by the
         # INSID3_LOG diagnostic logger (written as gamma_bo/beta_bo, else null).
@@ -748,11 +763,34 @@ class INSID3(nn.Module):
             else:
                 sim_bg = torch.zeros_like(sim_pos)
 
-        sim_final = sim_pos - self.bg_beta * sim_bg
-        candidate_mask = sim_final > self.bg_gamma
-        if candidate_mask.sum() == 0:
-            # quantile() rejects bf16 (autocast/amp_downstream), so compute it in fp32.
-            candidate_mask = sim_final > float(torch.quantile(sim_final.float(), 0.9))
+        if self.voting_method == "fixed":
+            # Legacy HITL-tuned cutoff — byte-identical to the production path.
+            sim_final = sim_pos - self.bg_beta * sim_bg
+            candidate_mask = sim_final > self.bg_gamma
+            if candidate_mask.sum() == 0:
+                # quantile() rejects bf16 (autocast/amp_downstream), so compute it in fp32.
+                candidate_mask = sim_final > float(torch.quantile(sim_final.float(), 0.9))
+        else:
+            # Unsupervised per-interaction threshold on S = sim_pos - sim_bg (no
+            # bg_beta/bg_gamma). An empty mask is the CORRECT output for an absent
+            # target, so we deliberately do NOT apply the 0.9-quantile fallback:
+            # predict_mask already short-circuits on candidate_mask.sum()==0.
+            from models.adaptive_threshold import segment_scores
+            s = (sim_pos - sim_bg)
+            mask_np, _thr, _info = segment_scores(
+                s.detach().float().cpu().numpy().reshape(-1), method=self.voting_method)
+            candidate_mask = torch.as_tensor(
+                mask_np.reshape(sim_pos.shape), device=sim_pos.device)
+            # One-time proof the adaptive path is actually driving the mask (not a
+            # silent fall-through to 'fixed'). Logged once per model instance.
+            if not getattr(self, "_voting_method_logged", False):
+                self._voting_method_logged = True
+                logger.info(
+                    "INSID3 voting_method=%r active: adaptive threshold on S=sim_pos-sim_bg "
+                    "(thr=%.4f, %d/%d patches FG on first tile)",
+                    self.voting_method, float(_thr) if np.isfinite(_thr) else float("inf"),
+                    int(candidate_mask.sum()), int(candidate_mask.numel()),
+                )
 
         if log_on:
             # Pure side effect: nothing below touches the returned mask.
