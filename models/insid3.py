@@ -58,6 +58,8 @@ class INSID3(nn.Module):
         bg_gamma: float = 0.45,
         bg_top_k: int = 10,
         voting_method: str = "fixed",
+        voting_bg_beta: float = 1.0,
+        voting_gmm_offset: float | None = None,
         amp_dtype: str = "none",
         backward_matcher: str = "exact",
         cluster_workers: int = 0,
@@ -103,6 +105,14 @@ class INSID3(nn.Module):
             raise ValueError(
                 f"voting_method must be one of {list(_voting_methods)}, got {voting_method!r}")
         self.voting_method = voting_method
+        # Multiplier on sim_bg inside the adaptive S = sim_pos - voting_bg_beta*sim_bg
+        # calc (voting_method != "fixed"). Defaults to 1.0 so existing adaptive runs
+        # are byte-identical; set != 1.0 only to experiment with bg suppression strength
+        # independent of the "fixed" path's bg_beta/bg_gamma.
+        self.voting_bg_beta = voting_bg_beta
+        # Overrides adaptive_threshold.GMM_CAL_OFFSET for voting_method="gmm_calibrated"
+        # only, without touching the module global (None = use its default -0.025).
+        self.voting_gmm_offset = voting_gmm_offset
         # HITL-BO-tuned optima for the current interaction, if any. The tuning
         # harness may set these before segmenting; they are only read by the
         # INSID3_LOG diagnostic logger (written as gamma_bo/beta_bo, else null).
@@ -776,9 +786,10 @@ class INSID3(nn.Module):
             # target, so we deliberately do NOT apply the 0.9-quantile fallback:
             # predict_mask already short-circuits on candidate_mask.sum()==0.
             from models.adaptive_threshold import segment_scores
-            s = (sim_pos - sim_bg)
+            s = (sim_pos - self.voting_bg_beta * sim_bg)
             mask_np, _thr, _info = segment_scores(
-                s.detach().float().cpu().numpy().reshape(-1), method=self.voting_method)
+                s.detach().float().cpu().numpy().reshape(-1), method=self.voting_method,
+                gmm_offset=self.voting_gmm_offset)
             candidate_mask = torch.as_tensor(
                 mask_np.reshape(sim_pos.shape), device=sim_pos.device)
             # One-time proof the adaptive path is actually driving the mask (not a
@@ -786,9 +797,10 @@ class INSID3(nn.Module):
             if not getattr(self, "_voting_method_logged", False):
                 self._voting_method_logged = True
                 logger.info(
-                    "INSID3 voting_method=%r active: adaptive threshold on S=sim_pos-sim_bg "
-                    "(thr=%.4f, %d/%d patches FG on first tile)",
-                    self.voting_method, float(_thr) if np.isfinite(_thr) else float("inf"),
+                    "INSID3 voting_method=%r active: adaptive threshold on "
+                    "S=sim_pos-%.4f*sim_bg (thr=%.4f, %d/%d patches FG on first tile)",
+                    self.voting_method, self.voting_bg_beta,
+                    float(_thr) if np.isfinite(_thr) else float("inf"),
                     int(candidate_mask.sum()), int(candidate_mask.numel()),
                 )
 

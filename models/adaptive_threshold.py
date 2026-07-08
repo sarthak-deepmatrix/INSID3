@@ -200,6 +200,52 @@ def _g(g):
 
 
 # ---------------------------------------------------------------------------
+# Calibrated GMM voting method ("gmm_calibrated") -- benchmark-tuned variant of
+# gmm_bayes_threshold with its own PRESENCE_PROM/MIN_FG_FRAC and a human-bias
+# additive offset baked in (offset determined via insid3_benchmark.py's LOO
+# calibration against real HITL logs). Uses local constants rather than the
+# module globals above so it never perturbs the existing "gmm"/"auto" voters.
+# ---------------------------------------------------------------------------
+GMM_CAL_PRESENCE_PROM = 0.05
+GMM_CAL_MIN_FG_FRAC   = 0.001
+GMM_CAL_OFFSET        = -0.025
+
+
+def gmm_bayes_threshold_calibrated(s: np.ndarray, ks=(2, 3), offset: float | None = None):
+    """Same Bayes-crossing + presence-gate logic as gmm_bayes_threshold, but
+    with benchmark-calibrated PRESENCE_PROM/MIN_FG_FRAC and an additive human-
+    bias offset applied to the accepted threshold. See module docstring for
+    the empty-tile presence gate rationale. ``offset`` defaults to the
+    module-level GMM_CAL_OFFSET; pass a float to override per-call (e.g. from
+    INSID3.voting_gmm_offset) without perturbing the module global."""
+    if offset is None:
+        offset = GMM_CAL_OFFSET
+    s = np.asarray(s, dtype=np.float64).ravel(); s = s[np.isfinite(s)]
+    g = fit_gmm_auto(s, ks=ks)
+    if g is None:
+        return np.inf, {"reason": "too_few_points"}
+    mu, var, pi, k = g["mu"], g["var"], g["pi"], g["k"]
+
+    crossings = [_gauss_crossing(mu[i], var[i], pi[i], mu[i + 1], var[i + 1], pi[i + 1])
+                 for i in range(k - 1)]
+    bayes_crossing = float(crossings[-1])
+
+    top = k - 1
+    dom = int(np.argmax(pi))
+    prom = pi[top] / max(pi[dom], 1e-9)
+    fg_frac = float(np.mean(s >= bayes_crossing)) if np.isfinite(bayes_crossing) else 0.0
+    present = (mu[top] > mu[dom]) and (prom >= GMM_CAL_PRESENCE_PROM or fg_frac >= GMM_CAL_MIN_FG_FRAC)
+    if not present or fg_frac < GMM_CAL_MIN_FG_FRAC:
+        return np.inf, {"reason": "no_prominent_fg_mode",
+                        "prom": float(prom), "fg_frac": fg_frac,
+                        "bayes_crossing": bayes_crossing, **_g(g)}
+
+    thr = bayes_crossing + offset
+    return thr, {"reason": "ok", "prom": float(prom), "fg_frac": fg_frac,
+                "bayes_crossing": bayes_crossing, "offset": offset, **_g(g)}
+
+
+# ---------------------------------------------------------------------------
 # Kittler-Illingworth minimum-error threshold (histogram, analytic fallback)
 # ---------------------------------------------------------------------------
 def kittler_illingworth(s: np.ndarray, bins: int = 256):
@@ -322,7 +368,8 @@ def otsu(s: np.ndarray, bins: int = 256):
 #  utils/vector_output.py: a dict maps the flag to the handler.
 # ---------------------------------------------------------------------------
 _THRESHOLD_STRATEGIES = {
-    "gmm":      lambda s: gmm_bayes_threshold(s),
+    "gmm":            lambda s: gmm_bayes_threshold(s),
+    "gmm_calibrated": lambda s: gmm_bayes_threshold_calibrated(s),
     "triangle": lambda s: (triangle(s), {"reason": "ok", "method": "triangle"}),
     "kde":      lambda s: kde_valley_from_right(s),
     "ki":       lambda s: (kittler_illingworth(s), {"reason": "ok", "method": "ki"}),
@@ -335,7 +382,7 @@ VALID_METHODS = ("auto", *_THRESHOLD_STRATEGIES)
 # ---------------------------------------------------------------------------
 # public entry point
 # ---------------------------------------------------------------------------
-def segment_scores(s, method: str = "auto"):
+def segment_scores(s, method: str = "auto", gmm_offset: float | None = None):
     """Given the 1D score vector s = pos_sim - bg_sim for one interaction,
     return (mask, threshold, info). mask[i]=True means patch i is foreground.
     An empty mask (all False) is the correct output for an empty/absent target
@@ -388,6 +435,8 @@ def segment_scores(s, method: str = "auto"):
                         "triangle": float(t_tri) if np.isfinite(t_tri) else None,
                         "kde": None if not np.isfinite(t_kde) else float(t_kde),
                         "kde_reason": kde_info.get("reason")}
+    elif method == "gmm_calibrated" and gmm_offset is not None:
+        thr, info = gmm_bayes_threshold_calibrated(s, offset=gmm_offset)
     else:
         strat = _THRESHOLD_STRATEGIES.get(method)
         if strat is None:
