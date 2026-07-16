@@ -242,3 +242,98 @@ def compute_ref_prototype(feat_refs_deb: torch.Tensor, ref_masks: torch.Tensor) 
     return F.normalize(
         torch.stack(ref_prototypes).mean(dim=0), p=2, dim=0
     ).unsqueeze(1)
+
+
+def compute_purified_reference(
+    feat_refs_deb: torch.Tensor,
+    ref_masks: torch.Tensor,
+    purify_min_population: float,
+    purify_distance_threshold: float,
+) -> dict:
+    """Phase 1: Semantic Mask Purification & multi-anchor centroid extraction.
+
+    Amputates CRF/annotation noise from the raw reference mask *without* spatial
+    erosion, using internal feature density. Features inside the raw noisy mask R
+    are agglomerative-clustered; clusters whose population weight
+    ``w_n = |C_n| / |R|`` falls below ``purify_min_population`` are discarded as noise. The
+    survivors define three anchors used by the spatial-trap candidate rule and
+    the star/multi_anchor seed selection:
+
+      - ``valid_centroids`` (mu_c): one L2-normalized mean feature vector per
+        surviving cluster — a multi-modal anchor set (e.g. sunlit vs. shadowed
+        roof) that replaces the single collapsed prototype (fixes Prototype
+        Collapse).
+      - ``global_mean`` (mu_global): the L2-normalized mean of every patch in the
+        purified region — the single aggregate shield that suppresses Trojan
+        background distractors (a road can no longer hide behind one noise mode).
+      - ``purified_in_ref``: a boolean over every reference patch (row-major,
+        aligned with ``ref_flat``), True where the patch belongs to a surviving
+        cluster — the purified mask as a spatial union.
+      - ``ref_flat``: (N_ref, C) L2-normalized features of every reference patch,
+        for the spatial-trap nearest-neighbor search over the whole image Omega.
+
+    Args:
+        feat_refs_deb: (S, C, h, w) L2-normalized, positionally-debiased ref features.
+        ref_masks: (S, 1, H, W) binary masks at image resolution.
+        purify_min_population: minimum cluster population weight to survive (e.g. 0.05).
+        purify_distance_threshold: cosine-distance cutoff for the in-mask
+            agglomerative clustering (passed as ``tau = 1 - threshold``).
+
+    Returns:
+        dict with ``valid_centroids`` (M, C), ``global_mean`` (C,),
+        ``purified_in_ref`` (N_ref,) bool, ``ref_flat`` (N_ref, C).
+    """
+    S, C, h, w = feat_refs_deb.shape
+    device = feat_refs_deb.device
+    n_ref = S * h * w
+
+    # Every reference patch, row-major (s, row, col) -> flat index; L2-normalized so
+    # the spatial-trap cosine NN over Omega is a plain dot product.
+    ref_flat = F.normalize(
+        feat_refs_deb.permute(0, 2, 3, 1).reshape(n_ref, C), p=2, dim=1
+    )
+    purified_in_ref = torch.zeros(n_ref, dtype=torch.bool, device=device)
+
+    # Foreground boolean aligned with ref_flat (mirrors compute_ref_prototype).
+    mask_flat = torch.zeros(n_ref, dtype=torch.bool, device=device)
+    for s in range(S):
+        mask_s = downsample_mask(ref_masks[s:s + 1], h, w).reshape(-1)  # (h*w,)
+        mask_flat[s * h * w:(s + 1) * h * w] = mask_s
+
+    fg_idx = torch.nonzero(mask_flat, as_tuple=False).squeeze(1)  # indices into ref_flat
+    R = ref_flat[fg_idx]  # (|R|, C) the raw, noisy mask features
+    n_r = R.shape[0]
+    if n_r == 0:  # no foreground annotated (all-negative references): empty anchors
+        return {"valid_centroids": torch.zeros((0, C), device=device),
+                "global_mean": torch.zeros(C, device=device),
+                "purified_in_ref": purified_in_ref, "ref_flat": ref_flat}
+
+    if n_r == 1:
+        labels = torch.zeros(1, dtype=torch.long, device=device)
+    else:
+        labels = agglomerative_clustering(R, tau=1.0 - purify_distance_threshold)
+    K = int(labels.max().item()) + 1
+
+    # Population weight per cluster; keep clusters with w_n >= purify_min_population.
+    counts = torch.bincount(labels, minlength=K).float()
+    valid = (counts / float(n_r)) >= purify_min_population
+    if not bool(valid.any()):
+        # Never return empty anchors — fall back to the single largest cluster.
+        valid = torch.zeros(K, dtype=torch.bool, device=device)
+        valid[int(torch.argmax(counts).item())] = True
+
+    centroids = []
+    purified_local = torch.zeros(n_r, dtype=torch.bool, device=device)
+    for k in range(K):
+        if not bool(valid[k]):
+            continue
+        member = labels == k
+        purified_local |= member
+        centroids.append(F.normalize(R[member].mean(dim=0), p=2, dim=0).unsqueeze(0))
+    valid_centroids = torch.cat(centroids, dim=0)  # (M, C)
+
+    purified_in_ref[fg_idx[purified_local]] = True
+    global_mean = F.normalize(R[purified_local].mean(dim=0), p=2, dim=0)  # (C,)
+
+    return {"valid_centroids": valid_centroids, "global_mean": global_mean,
+            "purified_in_ref": purified_in_ref, "ref_flat": ref_flat}

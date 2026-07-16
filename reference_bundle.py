@@ -235,7 +235,7 @@ def _export_namespace(a: argparse.Namespace) -> argparse.Namespace:
         amp_dtype=a.amp_dtype,
         device=a.device,
         candidate_method="vote",
-        tau=0.6, merge_thresh=0.2,
+        target_cluster_distance_threshold=0.6, merge_thresh=0.2,
         bg_beta=0.30, bg_gamma=0.45, bg_top_k=10,
         crf_mask_refinement=False,
     )

@@ -5,12 +5,10 @@ from __future__ import annotations
 import os
 import contextlib
 import logging
-import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import einops
-import math
 from PIL import Image
 
 # Optional per-phase timing. profiling lives in the *project* utils (merged onto this
@@ -31,13 +29,25 @@ from utils.clustering import (
     submit_linkage,
     compute_cluster_prototypes,
     compute_ref_prototype,
+    compute_purified_reference,
 )
 from utils.data import build_transform, downsample_mask, load_image, load_mask
 from utils.keypoints import kernel_softargmax_get_matches_logits, rescale_points
 from utils.refinement import upsample_mask, init_crf, crf_refine
-from utils import insid3_logging
+from utils.candidate_strategies import (
+    build_candidate_strategy, VALID_CANDIDATE_METHODS, build_bg_bank,
+)
+from utils.seed_strategies import build_seed_strategy, VALID_SEED_METHODS, VALID_SK_FUSION_METHODS
 
 logger = logging.getLogger(__name__)
+
+# Encoder input normalization presets. "sat" is tuned for satellite imagery
+# (the DINOv3 sat493m pretraining distribution); "imagenet" matches the standard
+# timm/ImageNet statistics.
+NORMALIZATION_PRESETS = {
+    "sat": {"mean": [0.430, 0.411, 0.296], "std": [0.213, 0.156, 0.143]},
+    "imagenet": {"mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225]},
+}
 
 
 class INSID3(nn.Module):
@@ -48,10 +58,11 @@ class INSID3(nn.Module):
         encoder: nn.Module,
         image_size: int = 1024,
         svd_components: int = 500,
-        tau: float = 0.6,
+        target_cluster_distance_threshold: float = 0.6,
         merge_threshold: float = 0.2,
         mask_refiner: str = "bilinear",
         resize_to_orig_size: bool = True,
+        nearest_mask_upsample: bool = True,
         device: str = "cuda",
         candidate_method: str = "vote",
         bg_beta: float = 0.30,
@@ -60,14 +71,32 @@ class INSID3(nn.Module):
         voting_method: str = "fixed",
         voting_bg_beta: float = 1.0,
         voting_gmm_offset: float | None = None,
+        cluster_distance_threshold: float = 0.3,
+        seed_method: str = "cross_sim_argmax",
+        sk_fusion_method: str = "additive",
+        shield_lambda: float = 1.0,
+        purify_min_population: float = 0.05,
+        purify_distance_threshold: float = 0.3,
+        penalty_power: float = 1.0,
         amp_dtype: str = "none",
         backward_matcher: str = "exact",
         cluster_workers: int = 0,
         amp_downstream: bool = False,
+        normalization: str = "sat",
     ):
         super().__init__()
         self.encoder = encoder
         self.device = device
+        # Input normalization stats fed to the frozen encoder. "sat" matches the
+        # sat493m satellite pretraining distribution (default); "imagenet" uses the
+        # standard timm stats. Used by _build_positional_basis' noise probe.
+        try:
+            self._norm_stats = NORMALIZATION_PRESETS[normalization]
+        except KeyError:
+            raise ValueError(
+                f"normalization must be one of {sorted(NORMALIZATION_PRESETS)}, "
+                f"got {normalization!r}")
+        self.normalization = normalization
         # Threads used to parallelize the per-tile agglomerative-linkage step across a
         # batch in segment_batch. scipy's linkage is CPU-bound and releases the GIL, so a
         # pool runs many tiles' linkages concurrently, hiding the clustering stall behind
@@ -84,13 +113,59 @@ class INSID3(nn.Module):
         self._amp_downstream = bool(amp_downstream)
         self.image_size = image_size
         self.svd_components = svd_components
-        self.tau = tau
+        self.target_cluster_distance_threshold = target_cluster_distance_threshold
         self.merge_threshold = merge_threshold
         self.mask_refiner = mask_refiner
         self.resize_to_orig_size = resize_to_orig_size
-        if candidate_method not in ("vote", "contrastive"):
-            raise ValueError(f"candidate_method must be 'vote' or 'contrastive', got {candidate_method!r}")
+        # Mask upsampling interpolation for _finalize_mask. "nearest" (default) keeps
+        # the hard patch-block boundaries, avoiding the interpolation blur / fine-detail
+        # loss; "bilinear" (legacy) smooths then re-binarizes at 0.5.
+        self.mask_upsample_mode = "nearest" if nearest_mask_upsample else "bilinear"
+        # Candidate-patch localization is a pluggable strategy (utils.candidate_strategies):
+        # build_candidate_strategy validates candidate_method and dispatches vote /
+        # contrastive / hybrid_cluster_tbs / spatial_trap. The strategy holds a back-ref to
+        # self and reads live-tunable config (bg_beta/bg_gamma/voting_method/...) at call time.
+        if candidate_method not in VALID_CANDIDATE_METHODS:
+            raise ValueError(
+                f"candidate_method must be one of {list(VALID_CANDIDATE_METHODS)}, "
+                f"got {candidate_method!r}")
         self.candidate_method = candidate_method
+        self._candidate_strategy = build_candidate_strategy(candidate_method, self)
+        # Seed selection / cluster aggregation is a pluggable strategy (Phase 4;
+        # utils.seed_strategies). "cross_sim_argmax" is the legacy path (argmax cross-sim
+        # to ref_prototype + area-weighted merge, byte-identical to prod). "star"/
+        # "multi_anchor" use the asymmetric s^cross_k (positive = max over purified
+        # valid_centroids; penalty = global_mean shield, λ-discounted).
+        if seed_method not in VALID_SEED_METHODS:
+            raise ValueError(
+                f"seed_method must be one of {list(VALID_SEED_METHODS)}, got {seed_method!r}")
+        self.seed_method = seed_method
+        self._seed_strategy = build_seed_strategy(seed_method, self)
+        # star/multi_anchor Phase-4 final combined score S_k = fuse(s_patch, s_intra):
+        # "additive" (default) = (1-OMEGA)*s_patch + OMEGA*s_intra on the raw (unclamped)
+        # s_patch; "multiplicative" = the historical max(0, s_patch)*s_intra AND-gate.
+        # See utils/seed_strategies.py's module docstring for the full rationale.
+        if sk_fusion_method not in VALID_SK_FUSION_METHODS:
+            raise ValueError(
+                f"sk_fusion_method must be one of {list(VALID_SK_FUSION_METHODS)}, "
+                f"got {sk_fusion_method!r}")
+        self.sk_fusion_method = sk_fusion_method
+        # λ shield discount for the relevance-shielded background penalty, shared by
+        # hybrid_cluster_tbs (its centroid shield) and the star/multi_anchor seed s^cross
+        # penalty (its global_mean shield): ReLU(bg_sim - λ*shield). 1.0 = original behavior.
+        self.shield_lambda = shield_lambda
+        # [purification] min in-mask cluster population weight to survive, and the cosine-
+        # distance cutoff for that clustering (Phase 1, compute_purified_reference).
+        self.purify_min_population = purify_min_population
+        self.purify_distance_threshold = purify_distance_threshold
+        # NOTE: seed-set / Phase-4 aggregation thresholds are no longer fixed config
+        # (removed seed_score_threshold / seed_alpha) -- star/multi_anchor now fit a
+        # dual 1D GMM per tile on s^cross_k / S_k directly. See utils/seed_strategies.py.
+        # Exponent on the aggregated shielded-top-k background penalty, shared by the
+        # hybrid_cluster_tbs candidate scorer and the star/multi_anchor seed s_patch:
+        # penalty = beta * (agg_k ReLU(bg_sim - λ*shield))^penalty_power. 1.0 = original
+        # behavior; >1 sharpens the penalty so weakly-shielded background is suppressed harder.
+        self.penalty_power = penalty_power
         self.bg_beta = bg_beta
         self.bg_gamma = bg_gamma
         self.bg_top_k = bg_top_k
@@ -113,6 +188,9 @@ class INSID3(nn.Module):
         # Overrides adaptive_threshold.GMM_CAL_OFFSET for voting_method="gmm_calibrated"
         # only, without touching the module global (None = use its default -0.025).
         self.voting_gmm_offset = voting_gmm_offset
+        # [hybrid_cluster_tbs] cosine-distance cutoff for agglomerating the support
+        # patches into positive-anchor centroids (passed to HybridClusterTBSStrategy).
+        self.cluster_distance_threshold = cluster_distance_threshold
         # HITL-BO-tuned optima for the current interaction, if any. The tuning
         # harness may set these before segmenting; they are only read by the
         # INSID3_LOG diagnostic logger (written as gamma_bo/beta_bo, else null).
@@ -286,7 +364,7 @@ class INSID3(nn.Module):
         workers = self._cluster_workers or min(max(1, batch_size), os.cpu_count() or 1)
         sub = [(state["dists"][i], state["ns"][i]) for i in state["to_cluster"]]
         with _phase("cluster_submit", device=False):  # parent-side condense + dispatch
-            return submit_linkage(sub, self.tau, workers)
+            return submit_linkage(sub, self.target_cluster_distance_threshold, workers)
 
     def _finalize_chunk(self, state: dict, handle, ctx: dict) -> list:
         """Phase 3 (GPU): resolve labels, then prototypes + aggregation + finalize per tile."""
@@ -360,21 +438,29 @@ class INSID3(nn.Module):
         # Reference prototype (averaged across shots)
         ref_prototype = compute_ref_prototype(feat_refs_deb[0], ref_masks)
 
-        # Candidate localization (forward + backward matching)
-        if self.candidate_method == "contrastive":
-            candidate_mask = self._locate_candidates_contrastive(
-                feat_refs_deb, ref_masks, feat_tgt_deb, ref_prototype, h, w
-            )
-        else:
-            candidate_mask = self._locate_candidates_vote(
-                feat_refs_deb, ref_masks, feat_tgt_deb, ref_prototype, h, w
-            )
+        # Phase 1 purification anchors (needed by spatial_trap and/or star/multi_anchor).
+        purif: dict = {}
+        seed_bg_bank = None
+        if self._needs_purification():
+            purif = compute_purified_reference(
+                feat_refs_deb[0], ref_masks, self.purify_min_population, self.purify_distance_threshold)
+            seed_bg_bank = build_bg_bank(feat_refs_deb, ref_masks)
+
+        # Candidate localization — same strategy dispatch as the batched path
+        # (_candidate_mask), so the single-tile and batched paths agree for every
+        # candidate_method (incl. hybrid_cluster_tbs). ctx mirrors the batched
+        # _build_reference_context: feat_refs_deb stored as (S, C, h, w).
+        ctx = {"C": C, "h": h, "w": w,
+               "feat_refs_deb": feat_refs_deb[0], "ref_masks": ref_masks,
+               "ref_prototype": ref_prototype, **purif}
+        ctx.update(self._candidate_strategy.build_reference_context(feat_refs_deb[0], ref_masks))
+        candidate_mask = self._candidate_strategy.locate(feat_tgt_deb, ctx)
         if candidate_mask.sum() == 0:
             return self._finalize_mask(candidate_mask, tgt_image)
 
         # Fine-grained clustering
         feat_tgt_flat = feat_tgt[0].reshape(C, -1).permute(1, 0)
-        cluster_labels = agglomerative_clustering(feat_tgt_flat, self.tau).reshape(h, w)
+        cluster_labels = agglomerative_clustering(feat_tgt_flat, self.target_cluster_distance_threshold).reshape(h, w)
         K = int(cluster_labels.max().item()) + 1
 
         feat_tgt_deb_flat = feat_tgt_deb[0].reshape(C, -1).permute(1, 0)
@@ -385,7 +471,10 @@ class INSID3(nn.Module):
         # Seed selection and cluster aggregation
         pred_mask = self._seed_and_aggregate(
             candidate_mask, cluster_labels, cluster_protos, K,
-            ref_prototype, feat_tgt, feat_tgt_deb, h, w
+            ref_prototype, feat_tgt, feat_tgt_deb, h, w,
+            valid_centroids=purif.get("valid_centroids"),
+            global_mean=purif.get("global_mean"),
+            seed_bg_bank=seed_bg_bank,
         )
 
         return self._finalize_mask(pred_mask, tgt_image)
@@ -482,37 +571,40 @@ class INSID3(nn.Module):
 
         ref_prototype = compute_ref_prototype(feat_refs_deb, ref_masks)
 
-        # FAISS: references are fixed across all targets, so build the IVF index
-        # once and reuse it for every tile. Vote needs a per-reference index; the
-        # contrastive path needs a single index over the background bank.
-        ref_indices = None
-        bg_index = None
-        if self.backward_matcher == "faiss":
-            if self.candidate_method == "contrastive":
-                bg_index = self._build_bg_ivf_index(feat_refs_deb.unsqueeze(0), ref_masks)
-            else:
-                ref_indices = self._build_ref_ivf_indices(feat_refs_deb.unsqueeze(0), ref_masks)
+        ctx = {"S": S, "C": C, "h": h, "w": w,
+               "feat_refs_deb": feat_refs_deb, "ref_masks": ref_masks,
+               "ref_prototype": ref_prototype}
+        # Candidate-method-specific target-independent context (FAISS indices, or the
+        # hybrid support/background banks + scorer). References are fixed across all
+        # targets, so the strategy builds these once here and reuses them per tile —
+        # passing the *same* tensor objects lets the hybrid scorer's id()-keyed caches hit.
+        ctx.update(self._candidate_strategy.build_reference_context(feat_refs_deb, ref_masks))
 
-        return {"S": S, "C": C, "h": h, "w": w,
-                "feat_refs_deb": feat_refs_deb, "ref_masks": ref_masks,
-                "ref_prototype": ref_prototype,
-                "ref_indices": ref_indices, "bg_index": bg_index}
+        if self._needs_purification():
+            # Phase 1: purify the raw reference mask and extract multi-modal anchors
+            # (valid_centroids, global_mean) + the purified spatial union + ref_flat.
+            # Target-independent, so it is computed once and reused across all tiles.
+            # Shared with the star/multi_anchor seed methods (see _needs_purification).
+            ctx.update(compute_purified_reference(
+                feat_refs_deb, ref_masks, self.purify_min_population, self.purify_distance_threshold))
+            # Plain background bank for the star/multi_anchor seed s^cross penalty.
+            ctx["seed_bg_bank"] = build_bg_bank(feat_refs_deb.unsqueeze(0), ref_masks)
+
+        return ctx
+
+    def _needs_purification(self) -> bool:
+        """Whether Phase-1 purification anchors are required by the active methods."""
+        return (self.candidate_method == "spatial_trap"
+                or self.seed_method in ("star", "multi_anchor"))
 
     def _candidate_mask(self, feat_tgt_deb: torch.Tensor, ctx: dict) -> torch.Tensor:
-        """Locate candidate target patches given a precomputed reference context."""
-        h, w = ctx["h"], ctx["w"]
-        ref_masks = ctx["ref_masks"]
-        ref_prototype = ctx["ref_prototype"]
-        feat_refs_deb = ctx["feat_refs_deb"].unsqueeze(0)  # (1, S, C, h, w)
-        if self.candidate_method == "contrastive":
-            return self._locate_candidates_contrastive(
-                feat_refs_deb, ref_masks, feat_tgt_deb, ref_prototype, h, w,
-                bg_index=ctx.get("bg_index"),
-            )
-        return self._locate_candidates_vote(
-            feat_refs_deb, ref_masks, feat_tgt_deb, ref_prototype, h, w,
-            ref_indices=ctx.get("ref_indices"),
-        )
+        """Locate candidate target patches given a precomputed reference context.
+
+        Delegates to the active candidate strategy (utils.candidate_strategies),
+        selected by candidate_method in __init__. Shared by the single-tile
+        (predict_mask) and batched (segment_batch) paths.
+        """
+        return self._candidate_strategy.locate(feat_tgt_deb, ctx)
 
     def _aggregate_with_labels(self, feat_tgt: torch.Tensor, feat_tgt_deb: torch.Tensor,
                                tgt_image: torch.Tensor, ctx: dict,
@@ -533,7 +625,10 @@ class INSID3(nn.Module):
 
         pred_mask = self._seed_and_aggregate(
             candidate_mask, cluster_labels, cluster_protos, K,
-            ref_prototype, feat_tgt, feat_tgt_deb, h, w
+            ref_prototype, feat_tgt, feat_tgt_deb, h, w,
+            valid_centroids=ctx.get("valid_centroids"),
+            global_mean=ctx.get("global_mean"),
+            seed_bg_bank=ctx.get("seed_bg_bank"),
         )
         return self._finalize_mask(pred_mask, tgt_image)
 
@@ -552,7 +647,7 @@ class INSID3(nn.Module):
 
         # Clustering stays fp32 (no autocast) so the partition is bit-for-bit unchanged.
         feat_tgt_flat = feat_tgt[0].reshape(C, -1).permute(1, 0)
-        cluster_labels = agglomerative_clustering(feat_tgt_flat, self.tau).reshape(h, w)
+        cluster_labels = agglomerative_clustering(feat_tgt_flat, self.target_cluster_distance_threshold).reshape(h, w)
         with self._downstream_amp():
             return self._aggregate_with_labels(
                 feat_tgt, feat_tgt_deb, tgt_image, ctx, candidate_mask, cluster_labels
@@ -566,7 +661,7 @@ class INSID3(nn.Module):
         from torchvision.transforms.functional import normalize
         noise_img = normalize(
             torch.zeros(1, 3, self.image_size, self.image_size),
-            mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225],
+            mean=self._norm_stats["mean"], std=self._norm_stats["std"],
         ).to(device)
         noise_fmaps = self.encoder.to(device).get_intermediate_layers(
             noise_img, n=1, reshape=True
@@ -588,320 +683,6 @@ class INSID3(nn.Module):
         X_deb = torch.matmul(P_perp.unsqueeze(0), X).reshape(B, T, C, H, W)
         return F.normalize(X_deb, p=2, dim=2)
 
-    # ──────── Candidate localization ────────
-
-    def _build_ref_ivf_indices(self, feat_refs_deb: torch.Tensor, ref_masks: torch.Tensor) -> list:
-        """Build one GPU IVF-Flat index per non-empty reference (faiss backward matcher).
-
-        Empty-mask references get a ``None`` placeholder (they never vote). Reusable
-        across many targets since the reference side is target-independent.
-        """
-        from utils.ann import build_ivf_index
-        indices = []
-        S = feat_refs_deb.shape[1]
-        for m in range(S):
-            if ref_masks[m].max() == 0:
-                indices.append(None)
-                continue
-            feat_ref_m = feat_refs_deb[0, m]  # (C, Hs, Ws)
-            indices.append(build_ivf_index(feat_ref_m.reshape(feat_ref_m.shape[0], -1).T))
-        return indices
-
-    def _locate_candidates_vote(
-        self,
-        feat_refs_deb: torch.Tensor,
-        ref_masks: torch.Tensor,
-        feat_tgt_deb: torch.Tensor,
-        ref_prototype: torch.Tensor,
-        h: int,
-        w: int,
-        ref_indices: list | None = None,
-    ) -> torch.Tensor:
-        """Find candidate target patches via forward and backward matching.
-
-        Args:
-            feat_refs_deb: (1, S, C, h, w) debiased reference features.
-            feat_tgt_deb:  (1, C, h, w) debiased target features.
-            ref_indices:   optional prebuilt FAISS indices per reference (faiss mode);
-                           when None they are built on the fly.
-        """
-        # Forward: positive similarity to aggregated reference prototype
-        sim_fwd = torch.einsum('bchw,cd->bhw', feat_tgt_deb, ref_prototype).squeeze(0)
-        forward_mask = sim_fwd > 0
-        if forward_mask.sum() == 0:
-            # quantile() rejects bf16 (autocast/amp_downstream), so compute it in fp32.
-            forward_mask = sim_fwd > float(torch.quantile(sim_fwd.float(), 0.9))
-
-        use_faiss = self.backward_matcher == "faiss"
-        if use_faiss:
-            from utils.ann import build_ivf_index, ivf_nearest
-            tgt_flat = feat_tgt_deb[0].reshape(feat_tgt_deb.shape[1], -1).T  # (h*w, C)
-
-        # Backward: majority-vote over nearest neighbours in each reference
-        S = feat_refs_deb.shape[1]
-        votes = torch.zeros((h, w), dtype=torch.int32, device=feat_tgt_deb.device)
-        k = 0  # Number of references with a non-empty mask (i.e. that can cast a vote)
-        for m in range(S):
-            if ref_masks[m].max() == 0:
-                continue  # Empty mask (negative example): cannot vote, excluded from threshold
-            k += 1
-            feat_ref_m = feat_refs_deb[0, m]  # (C, Hs, Ws)
-            Hs, Ws = feat_ref_m.shape[1], feat_ref_m.shape[2]
-            ref_mask_m = downsample_mask(ref_masks[m:m+1], Hs, Ws).squeeze(0)  # (Hs, Ws)
-
-            if use_faiss:
-                index = (ref_indices[m] if ref_indices is not None
-                         else build_ivf_index(feat_ref_m.reshape(feat_ref_m.shape[0], -1).T))
-                best_idx = ivf_nearest(index, tgt_flat).reshape(h, w)  # (h, w), may hold -1
-                valid = best_idx >= 0
-                rows = torch.zeros_like(best_idx)
-                cols = torch.zeros_like(best_idx)
-                rows[valid] = best_idx[valid] // Ws
-                cols[valid] = best_idx[valid] % Ws
-                vote_m = ref_mask_m[rows, cols].to(torch.int32)
-                vote_m[~valid] = 0  # IVF misses cast no vote
-                votes += vote_m
-            else:
-                # Exact: full cosine-similarity tensor, argmax over the reference grid
-                sim0 = torch.einsum('chw,cxy->hwxy', feat_ref_m, feat_tgt_deb[0])  # (Hs, Ws, h, w)
-                sim_t_to_r = sim0.permute(2, 3, 0, 1)  # (h, w, Hs, Ws)
-                best_idx = sim_t_to_r.reshape(h, w, -1).argmax(dim=2)  # (h, w)
-                rows = best_idx // Ws
-                cols = best_idx % Ws
-                votes += ref_mask_m[rows, cols].to(torch.int32)
-
-        majority_thresh = math.ceil(k / 2)
-        backward_mask = votes >= majority_thresh
-
-        return forward_mask & backward_mask
-
-    def _build_bg_bank(self, feat_refs_deb: torch.Tensor, ref_masks: torch.Tensor) -> torch.Tensor | None:
-        """Concatenate background patches across references → (N_bg, C), or None.
-
-        Empty-mask refs contribute all their patches; positive refs contribute only
-        their mask==0 (background) patches. Target-independent, so the result (and a
-        FAISS index over it) can be built once and reused across many targets.
-        """
-        S = feat_refs_deb.shape[1]
-        C_feat = feat_refs_deb.shape[2]
-        bg_feats = []
-        for m in range(S):
-            feat_m = feat_refs_deb[0, m]  # (C, Hs, Ws)
-            Hs, Ws = feat_m.shape[1], feat_m.shape[2]
-            if ref_masks[m].max() == 0:
-                bg_feats.append(feat_m.reshape(C_feat, -1).T)  # (Hs*Ws, C)
-            else:
-                fg_mask_m = downsample_mask(ref_masks[m:m+1], Hs, Ws)  # (Hs, Ws) bool
-                bg_patches = feat_m[:, ~fg_mask_m]  # (C, N_bg_m)
-                if bg_patches.shape[1] > 0:
-                    bg_feats.append(bg_patches.T)  # (N_bg_m, C)
-        return torch.cat(bg_feats, dim=0) if bg_feats else None
-
-    def _build_fg_bank(self, feat_refs_deb: torch.Tensor, ref_masks: torch.Tensor) -> torch.Tensor | None:
-        """Concatenate FOREGROUND patches across references → (N_fg, C), or None.
-
-        Mirror of _build_bg_bank on the mask==1 side. Not used by the scoring
-        rule itself — only by the INSID3_LOG diagnostic logger, which records
-        each target's top-K similarities to both banks.
-        """
-        S = feat_refs_deb.shape[1]
-        fg_feats = []
-        for m in range(S):
-            if ref_masks[m].max() == 0:
-                continue  # empty mask: no foreground to contribute
-            feat_m = feat_refs_deb[0, m]  # (C, Hs, Ws)
-            Hs, Ws = feat_m.shape[1], feat_m.shape[2]
-            fg_mask_m = downsample_mask(ref_masks[m:m+1], Hs, Ws)  # (Hs, Ws) bool
-            fg_patches = feat_m[:, fg_mask_m]  # (C, N_fg_m)
-            if fg_patches.shape[1] > 0:
-                fg_feats.append(fg_patches.T)  # (N_fg_m, C)
-        return torch.cat(fg_feats, dim=0) if fg_feats else None
-
-    def _build_bg_ivf_index(self, feat_refs_deb: torch.Tensor, ref_masks: torch.Tensor):
-        """Build a GPU IVF-Flat index over the background bank (faiss contrastive)."""
-        from utils.ann import build_ivf_index
-        bg_bank = self._build_bg_bank(feat_refs_deb, ref_masks)
-        return build_ivf_index(bg_bank) if bg_bank is not None else None
-
-    def _locate_candidates_contrastive(
-        self,
-        feat_refs_deb: torch.Tensor,
-        ref_masks: torch.Tensor,
-        feat_tgt_deb: torch.Tensor,
-        ref_prototype: torch.Tensor,
-        h: int,
-        w: int,
-        bg_index=None,
-    ) -> torch.Tensor:
-        """Find candidate target patches via soft contrastive thresholding.
-
-        sim_final = sim_pos - bg_beta * sim_bg, thresholded at bg_gamma, where
-        sim_bg is the mean similarity to the top-K nearest background patches.
-        With backward_matcher == "faiss" the top-K search uses GPU IVF-Flat ANN
-        instead of the brute-force matmul; bg_index, when supplied, is a prebuilt
-        index over the (target-independent) background bank.
-        """
-        sim_pos = torch.einsum('bchw,cd->bhw', feat_tgt_deb, ref_prototype).squeeze(0)  # (h, w)
-        tgt_flat = feat_tgt_deb[0].reshape(feat_tgt_deb.shape[1], -1).T  # (h*w, C)
-
-        log_on = insid3_logging.enabled()  # INSID3_LOG=1; default off → this if is the only cost
-        topk_bg_log = None  # (T, ≥Kb) on-device, exact path only; faiss logs recompute exactly
-        bg_bank = None
-
-        if self.backward_matcher == "faiss":
-            from utils.ann import ivf_topk_mean
-            if bg_index is None:
-                bg_index = self._build_bg_ivf_index(feat_refs_deb, ref_masks)
-            if bg_index is not None:
-                k = min(self.bg_top_k, bg_index.ntotal)
-                sim_bg = ivf_topk_mean(bg_index, tgt_flat, k).reshape(h, w)
-            else:
-                sim_bg = torch.zeros_like(sim_pos)
-        else:
-            bg_bank = self._build_bg_bank(feat_refs_deb, ref_masks)  # (N_bg, C) or None
-            if bg_bank is not None:
-                k = min(self.bg_top_k, bg_bank.shape[0])
-                if log_on:
-                    # One topk over the same matmul keeps the decision's top-k and the
-                    # logged top-32 literally the same tensor (values sorted desc, so
-                    # [:, :k].mean equals the untouched path bit-for-bit).
-                    k_keep = min(max(k, insid3_logging.TOP_K_LOG), bg_bank.shape[0])
-                    topk_bg_log = (tgt_flat @ bg_bank.T).topk(k_keep, dim=1).values
-                    sim_bg = topk_bg_log[:, :k].mean(dim=1).reshape(h, w)
-                else:
-                    sim_bg = (tgt_flat @ bg_bank.T).topk(k, dim=1).values.mean(dim=1).reshape(h, w)
-            else:
-                sim_bg = torch.zeros_like(sim_pos)
-
-        if self.voting_method == "fixed":
-            # Legacy HITL-tuned cutoff — byte-identical to the production path.
-            sim_final = sim_pos - self.bg_beta * sim_bg
-            candidate_mask = sim_final > self.bg_gamma
-            if candidate_mask.sum() == 0:
-                # quantile() rejects bf16 (autocast/amp_downstream), so compute it in fp32.
-                candidate_mask = sim_final > float(torch.quantile(sim_final.float(), 0.9))
-        else:
-            # Unsupervised per-interaction threshold on S = sim_pos - sim_bg (no
-            # bg_beta/bg_gamma). An empty mask is the CORRECT output for an absent
-            # target, so we deliberately do NOT apply the 0.9-quantile fallback:
-            # predict_mask already short-circuits on candidate_mask.sum()==0.
-            from models.adaptive_threshold import segment_scores
-            s = (sim_pos - self.voting_bg_beta * sim_bg)
-            mask_np, _thr, _info = segment_scores(
-                s.detach().float().cpu().numpy().reshape(-1), method=self.voting_method,
-                gmm_offset=self.voting_gmm_offset)
-            candidate_mask = torch.as_tensor(
-                mask_np.reshape(sim_pos.shape), device=sim_pos.device)
-            # One-time proof the adaptive path is actually driving the mask (not a
-            # silent fall-through to 'fixed'). Logged once per model instance.
-            if not getattr(self, "_voting_method_logged", False):
-                self._voting_method_logged = True
-                logger.info(
-                    "INSID3 voting_method=%r active: adaptive threshold on "
-                    "S=sim_pos-%.4f*sim_bg (thr=%.4f, %d/%d patches FG on first tile)",
-                    self.voting_method, self.voting_bg_beta,
-                    float(_thr) if np.isfinite(_thr) else float("inf"),
-                    int(candidate_mask.sum()), int(candidate_mask.numel()),
-                )
-
-        if log_on:
-            # Pure side effect: nothing below touches the returned mask.
-            try:
-                self._log_voting_diagnostics(
-                    feat_refs_deb, ref_masks, tgt_flat, sim_pos, sim_bg,
-                    topk_bg_log, bg_bank, bg_index,
-                )
-            except Exception:  # noqa: BLE001 — logging must never fail the request
-                insid3_logging.logger.exception("insid3 voting-diagnostics capture failed")
-        return candidate_mask
-
-    def _log_voting_diagnostics(
-        self,
-        feat_refs_deb: torch.Tensor,
-        ref_masks: torch.Tensor,
-        tgt_flat: torch.Tensor,
-        sim_pos: torch.Tensor,
-        sim_bg: torch.Tensor,
-        topk_bg_log: torch.Tensor | None,
-        bg_bank: torch.Tensor | None,
-        bg_index,
-    ) -> None:
-        """INSID3_LOG capture for _locate_candidates_contrastive (see insid3_logging).
-
-        Per target patch (T = h*w): pos_sim as used for the decision, top-32
-        similarities to the foreground and background banks (NaN-padded when a
-        bank has fewer entries), the decision's avg-topK bg term (bg_sim_used,
-        exact even under the faiss matcher where topk_bg_sims is recomputed
-        brute-force), and label = -1 (no accepted mask exists at scoring time;
-        attach later via insid3_logging.attach_label). Top-K selection stays
-        on-device; only (T, 32) slices move to host.
-        """
-        import hashlib
-
-        K = insid3_logging.TOP_K_LOG
-        T = tgt_flat.shape[0]
-
-        if topk_bg_log is None:  # faiss decision path: log exact top-K brute-force
-            if bg_bank is None:
-                bg_bank = self._build_bg_bank(feat_refs_deb, ref_masks)
-            if bg_bank is not None:
-                topk_bg_log = (tgt_flat @ bg_bank.T).topk(min(K, bg_bank.shape[0]), dim=1).values
-
-        fg_bank = self._build_fg_bank(feat_refs_deb, ref_masks)
-        topk_fg_log = None
-        if fg_bank is not None:
-            topk_fg_log = (tgt_flat @ fg_bank.T).topk(min(K, fg_bank.shape[0]), dim=1).values
-
-        def pad_k(vals: torch.Tensor | None) -> np.ndarray:
-            out = np.full((T, K), np.nan, dtype=np.float32)
-            if vals is not None:
-                kv = min(K, vals.shape[1])
-                out[:, :kv] = vals[:, :kv].detach().float().cpu().numpy()
-            return out
-
-        pos_np = sim_pos.detach().float().cpu().numpy().reshape(-1).astype(np.float32)
-        arrays = {
-            "pos_sim": pos_np,
-            "topk_fg_sims": pad_k(topk_fg_log),
-            "topk_bg_sims": pad_k(topk_bg_log),
-            # No accepted mask exists at scoring time; -1 = unknown (see docstring).
-            "label": np.full(T, -1, dtype=np.int8),
-            # The exact avg-topK term the decision used (matters under faiss ANN).
-            "bg_sim_used": sim_bg.detach().float().cpu().numpy().reshape(-1).astype(np.float32),
-        }
-
-        n_bg_pool = 0
-        if bg_bank is not None:
-            n_bg_pool = int(bg_bank.shape[0])
-        elif bg_index is not None:
-            n_bg_pool = int(bg_index.ntotal)
-
-        S = feat_refs_deb.shape[1]
-        n_valid = sum(int(ref_masks[m].max() > 0) for m in range(S))
-        h, w = sim_pos.shape
-        meta = {
-            "interaction_id": insid3_logging.new_interaction_id(),
-            "n_fg_refs_valid": n_valid,
-            "n_fg_refs_total": int(S),
-            "n_bg_pool": n_bg_pool,
-            "feature_dim": int(tgt_flat.shape[1]),
-            # Opaque content hash of the decision's pos_sim map — not a path/URL.
-            "image_id": hashlib.sha1(pos_np.tobytes()).hexdigest()[:16],
-            "gamma_used": float(self.bg_gamma),
-            "beta_used": float(self.bg_beta),
-            "gamma_bo": None if self.bg_gamma_bo is None else float(self.bg_gamma_bo),
-            "beta_bo": None if self.bg_beta_bo is None else float(self.bg_beta_bo),
-            # Extras for offline bookkeeping (supersets of the required schema).
-            "n_targets": int(T),
-            "feat_h": int(h),
-            "feat_w": int(w),
-            "kf_valid": 0 if fg_bank is None else min(K, int(fg_bank.shape[0])),
-            "kb_valid": 0 if topk_bg_log is None else min(K, int(topk_bg_log.shape[1])),
-            "bg_top_k_used": int(self.bg_top_k),
-            "backward_matcher": self.backward_matcher,
-        }
-        insid3_logging.log_interaction(arrays, meta)
-
     # ──────── Seed selection and cluster aggregation ────────
 
     def _seed_and_aggregate(
@@ -915,59 +696,28 @@ class INSID3(nn.Module):
         feat_tgt_deb: torch.Tensor,
         h: int,
         w: int,
+        valid_centroids: torch.Tensor | None = None,
+        global_mean: torch.Tensor | None = None,
+        seed_bg_bank: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Select the seed cluster and aggregate remaining clusters."""
-        matched_mask = candidate_mask & (cluster_labels >= 0)
-        if matched_mask.sum() == 0:
-            return candidate_mask
-
-        matched_ids, n_pixels = cluster_labels[matched_mask].unique(return_counts=True)
-
-        # Area weighting
-        all_areas = cluster_labels[cluster_labels >= 0].unique(return_counts=True)[1]
-        per_cluster = torch.zeros(K, device=cluster_labels.device)
-        per_cluster[matched_ids] = n_pixels.float()
-        area_weights = per_cluster / all_areas
-
-        # Seed selection: cluster with highest cross-image similarity
-        protos_matched = cluster_protos[matched_ids]
-        cross_sim_matched = (ref_prototype.T @ protos_matched.T).squeeze(0)
-        seed_idx = int(torch.argmax(cross_sim_matched).item())
-        seed_id = matched_ids[seed_idx].item()
-
-        # Intra-image similarity to seed (original feature space)
-        feat_tgt_flat = feat_tgt[0].reshape(feat_tgt.shape[1], -1).permute(1, 0)
-        orig_protos = compute_cluster_prototypes(
-            feat_tgt_flat, cluster_labels.view(-1), K
-        )
-        intra_sim = torch.einsum('c,kc->k', orig_protos[seed_id], orig_protos)
-
-        # Cross-image similarity per cluster (debiased space)
-        fg_sim = torch.einsum('bchw,cd->bhw', feat_tgt_deb, ref_prototype).squeeze(0)
-        cross_sim = torch.empty(K, device=fg_sim.device, dtype=fg_sim.dtype)
-        for k in range(K):
-            idx = (cluster_labels == k)
-            cross_sim[k] = fg_sim[idx].mean() if idx.any() else 0.0
-
-        # Combined score
-        combined = cross_sim * intra_sim
-        area_weights[seed_id] = 1.0
-        combined *= area_weights
-
-        final_mask = torch.zeros(h, w, dtype=torch.bool, device=cluster_labels.device)
-        valid = cluster_labels >= 0
-        final_mask[valid] = combined[cluster_labels[valid]] > self.merge_threshold
-        return final_mask
+        """Delegate seed selection / cluster aggregation to the active seed strategy
+        (utils.seed_strategies), selected by seed_method in __init__."""
+        return self._seed_strategy.aggregate(
+            candidate_mask, cluster_labels, cluster_protos, K,
+            ref_prototype, feat_tgt, feat_tgt_deb, h, w,
+            valid_centroids=valid_centroids, global_mean=global_mean,
+            seed_bg_bank=seed_bg_bank)
 
     # ──────── Mask finalization ────────
 
     def _finalize_mask(self, mask: torch.Tensor, tgt_image: torch.Tensor) -> torch.Tensor:
         """Upsample feature-resolution mask, optionally with CRF refinement."""
         H, W = tgt_image.shape[-2:]
-        up = upsample_mask(mask, H, W)
+        up = upsample_mask(mask, H, W, mode=self.mask_upsample_mode)
         if self.mask_refiner == 'crf':
             up = crf_refine(self._crf, self._crf_band_px, self._crf_p_core, tgt_image, up)
         # Resize to original target resolution
         if self.resize_to_orig_size:
-            up = upsample_mask(up, self._orig_tgt_size[0], self._orig_tgt_size[1])
+            up = upsample_mask(up, self._orig_tgt_size[0], self._orig_tgt_size[1],
+                               mode=self.mask_upsample_mode)
         return up

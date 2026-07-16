@@ -2,7 +2,7 @@
 
 The encoder forward over reference + target tiles is the dominant cost of an
 INSID3 run, yet the knobs a user tunes — ``bg_beta``/``bg_gamma`` and (for
-internal tests) ``bg_top_k``/``tau``/``merge_threshold`` plus the postprocess
+internal tests) ``bg_top_k``/``target_cluster_distance_threshold``/``merge_threshold`` plus the postprocess
 list — only affect the cheap post-encode math. This module encodes ONCE, caches
 the features, then regenerates masks from them with no further encoder calls, so
 a slider can re-render a small fixed target in well under a second.
@@ -142,15 +142,15 @@ class CachedSegmenter:
         gamma: float,
         *,
         top_k: int | None = None,
-        tau: float | None = None,
+        target_cluster_distance_threshold: float | None = None,
         merge_thresh: float | None = None,
         out_dir: str | Path | None = None,
         postprocess: list | None = None,
     ) -> dict[str, "Image.Image"]:
         """Regenerate per-tile masks for the given hyperparameters — no encoder.
 
-        beta/gamma are the user-facing knobs; top_k/tau/merge_thresh default to
-        the model's current values (internal-test knobs). When out_dir is given,
+        beta/gamma are the user-facing knobs; top_k/target_cluster_distance_threshold/
+        merge_thresh default to the model's current values (internal-test knobs). When out_dir is given,
         masks are written as cell_*.png and the optional postprocess filter list
         is applied in place. Returns {cell_name: PIL mask} at original tile size.
         """
@@ -161,8 +161,8 @@ class CachedSegmenter:
         m.bg_gamma = gamma
         if top_k is not None:
             m.bg_top_k = top_k
-        if tau is not None:
-            m.tau = tau
+        if target_cluster_distance_threshold is not None:
+            m.target_cluster_distance_threshold = target_cluster_distance_threshold
         if merge_thresh is not None:
             m.merge_threshold = merge_thresh
 
