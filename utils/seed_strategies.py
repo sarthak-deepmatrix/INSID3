@@ -91,6 +91,18 @@ KMEANS_ABSOLUTE_BG_VETO = 0.30
 KMEANS_ABSOLUTE_FG_PASS = 0.70
 KMEANS_MIN_R2 = 0.60
 
+# Hard per-cluster floor applied AFTER the guarded 2-means decision (see
+# aggregate() below): a cluster with S_k < KMEANS_SELECTION_FLOOR is never
+# selected even if the 2-means split (or a bg_veto/fg_pass/midpoint_fallback
+# branch) put it in the keep set -- e.g. a low-but-not-veto'd tile (max S_k
+# just above KMEANS_ABSOLUTE_BG_VETO) whose 2-means split still separates its
+# clusters into a "low"/"high" pair both sitting under real confidence. Only
+# bites in the kmeans_split branch: fg_pass requires min > 0.70 and
+# midpoint_fallback thresholds at 0.50, both already above this floor. Does
+# NOT apply to seed clusters (unioned in unconditionally regardless, same as
+# every other guard here -- see keep_local[seed_local] = True).
+KMEANS_SELECTION_FLOOR = 0.38
+
 # Softening exponent applied to the area weight before it multiplies S_k (see
 # module docstring / _AsymmetricSeedStrategy.aggregate): area_weight**AREA_WEIGHT_DELTA.
 # 1.0 = raw candidate-coverage fraction (aggressive bleed veto); lower values
@@ -365,6 +377,7 @@ class _AsymmetricSeedStrategy(SeedStrategy):
             return_info=True,
         )
         keep_local = torch.from_numpy(keep_local_np).to(device=device)
+        keep_local &= S_k >= KMEANS_SELECTION_FLOOR                  # hard per-cluster confidence floor
         keep_local[seed_local] = True                               # seeds always kept
 
         # Stash the per-matched-cluster seed-stage scores for external capture
