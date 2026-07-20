@@ -35,7 +35,7 @@ from utils.data import build_transform, downsample_mask, load_image, load_mask
 from utils.keypoints import kernel_softargmax_get_matches_logits, rescale_points
 from utils.refinement import upsample_mask, init_crf, crf_refine
 from utils.candidate_strategies import (
-    build_candidate_strategy, VALID_CANDIDATE_METHODS, build_bg_bank,
+    build_candidate_strategy, VALID_CANDIDATE_METHODS, build_bg_bank, target_grid_hw,
 )
 from utils.seed_strategies import build_seed_strategy, VALID_SEED_METHODS, VALID_SK_FUSION_METHODS
 
@@ -78,6 +78,7 @@ class INSID3(nn.Module):
         purify_min_population: float = 0.05,
         purify_distance_threshold: float = 0.3,
         penalty_power: float = 1.0,
+        hybrid_alpha: float = 0.0,
         amp_dtype: str = "none",
         backward_matcher: str = "exact",
         cluster_workers: int = 0,
@@ -166,6 +167,11 @@ class INSID3(nn.Module):
         # penalty = beta * (agg_k ReLU(bg_sim - λ*shield))^penalty_power. 1.0 = original
         # behavior; >1 sharpens the penalty so weakly-shielded background is suppressed harder.
         self.penalty_power = penalty_power
+        # hybrid_cluster_tbs only: geometric-mean blend weight for positive_part_hybrid =
+        # positive_part^(1-hybrid_alpha) * sim_global^hybrid_alpha (see
+        # utils.patch_scoring_strategies.blended_positive_part). 0.0 = off (unchanged
+        # multi-modal-only positive_part).
+        self.hybrid_alpha = hybrid_alpha
         self.bg_beta = bg_beta
         self.bg_gamma = bg_gamma
         self.bg_top_k = bg_top_k
@@ -205,7 +211,7 @@ class INSID3(nn.Module):
         if mask_refiner == 'crf':
             self._crf, self._crf_band_px, self._crf_p_core = init_crf(image_size, self.device)
 
-        self._transform = build_transform(image_size)
+        self._transform = build_transform(image_size, self._norm_stats["mean"], self._norm_stats["std"])
         self.reset_state()
 
     def reset_state(self) -> None:
@@ -347,7 +353,9 @@ class INSID3(nn.Module):
             for i in range(n_chunk):
                 if cand_masks[i].sum() == 0:
                     continue  # no candidates → no clustering needed (finalized empty below)
-                feat_flat = feats[i].reshape(C, -1).permute(1, 0)
+                # Debiased features: partition target clusters on the positionally-debiased
+                # space (matches predict_mask / _segment_with_context), not the raw space.
+                feat_flat = feats_deb[i].reshape(C, -1).permute(1, 0)
                 dists[i], ns[i] = cosine_distance_cpu(feat_flat)
                 to_cluster.append(i)
         return {"targets": targets, "tensors": tens, "sizes": sizes,
@@ -458,12 +466,11 @@ class INSID3(nn.Module):
         if candidate_mask.sum() == 0:
             return self._finalize_mask(candidate_mask, tgt_image)
 
-        # Fine-grained clustering
-        feat_tgt_flat = feat_tgt[0].reshape(C, -1).permute(1, 0)
-        cluster_labels = agglomerative_clustering(feat_tgt_flat, self.target_cluster_distance_threshold).reshape(h, w)
+        # Fine-grained clustering (debiased features -- see _segment_with_context)
+        feat_tgt_deb_flat = feat_tgt_deb[0].reshape(C, -1).permute(1, 0)
+        cluster_labels = agglomerative_clustering(feat_tgt_deb_flat, self.target_cluster_distance_threshold).reshape(h, w)
         K = int(cluster_labels.max().item()) + 1
 
-        feat_tgt_deb_flat = feat_tgt_deb[0].reshape(C, -1).permute(1, 0)
         cluster_protos = compute_cluster_prototypes(
             feat_tgt_deb_flat, cluster_labels.view(-1), K
         )
@@ -564,14 +571,23 @@ class INSID3(nn.Module):
         math: the debiased reference features, downsampling-ready masks, and the
         averaged foreground prototype.
         """
-        feat_refs = F.normalize(self._extract_features_2d(ref_images), p=2, dim=1)  # (S, C, h, w)
+        feat_refs = F.normalize(self._extract_features_2d(ref_images), p=2, dim=1)  # (S, C, ha, wa)
         feat_refs_deb = self._debias_2d(feat_refs)
-        S, C, h, w = feat_refs_deb.shape
+        S, C, ha, wa = feat_refs_deb.shape
         ref_masks = ref_masks.unsqueeze(1)  # (S, 1, H, W)
 
         ref_prototype = compute_ref_prototype(feat_refs_deb, ref_masks)
 
-        ctx = {"S": S, "C": C, "h": h, "w": w,
+        # ha/wa are the ANCHOR (reference) feature-grid dims, read straight off the
+        # encoder output: DINOv3 emits one patch token per patch_size² pixel block, so
+        # this is always (anchor_image_height // patch_size, anchor_image_width //
+        # patch_size) -- 1024/16 = 64 at the default image_size -- with no hardcoded
+        # constant. "h"/"w" are kept as aliases for backward compat (external tooling
+        # reads them), but they are the ANCHOR's, NOT the target's: consumers of the
+        # TARGET grid must derive it from the target tensor via
+        # utils.candidate_strategies.target_grid_hw. The two only coincide because
+        # build_transform resizes both sides to the same square image_size.
+        ctx = {"S": S, "C": C, "ha": ha, "wa": wa, "h": ha, "w": wa,
                "feat_refs_deb": feat_refs_deb, "ref_masks": ref_masks,
                "ref_prototype": ref_prototype}
         # Candidate-method-specific target-independent context (FAISS indices, or the
@@ -616,7 +632,10 @@ class INSID3(nn.Module):
         paths so both produce identical masks; only where ``cluster_labels`` is computed
         differs (inline vs. parallelized across the batch).
         """
-        C, h, w = ctx["C"], ctx["h"], ctx["w"]
+        C = ctx["C"]
+        # Target grid, derived from the target's own features -- not ctx["h"]/["w"]
+        # (the ANCHOR's dims; see _build_reference_context / target_grid_hw).
+        h, w = target_grid_hw(feat_tgt_deb)
         ref_prototype = ctx["ref_prototype"]
         K = int(cluster_labels.max().item()) + 1
 
@@ -639,15 +658,18 @@ class INSID3(nn.Module):
         Identical to the target side of predict_mask; only the feature source differs
         (passed in, already encoded + debiased).
         """
-        C, h, w = ctx["C"], ctx["h"], ctx["w"]
+        C = ctx["C"]
+        # Target grid, derived from the target's own features (see target_grid_hw).
+        h, w = target_grid_hw(feat_tgt_deb)
         with self._downstream_amp():
             candidate_mask = self._candidate_mask(feat_tgt_deb, ctx)
         if candidate_mask.sum() == 0:
             return self._finalize_mask(candidate_mask, tgt_image)
 
         # Clustering stays fp32 (no autocast) so the partition is bit-for-bit unchanged.
-        feat_tgt_flat = feat_tgt[0].reshape(C, -1).permute(1, 0)
-        cluster_labels = agglomerative_clustering(feat_tgt_flat, self.target_cluster_distance_threshold).reshape(h, w)
+        # Debiased features -- see predict_mask / _encode_chunk for the other two sites.
+        feat_tgt_deb_flat = feat_tgt_deb[0].reshape(C, -1).permute(1, 0)
+        cluster_labels = agglomerative_clustering(feat_tgt_deb_flat, self.target_cluster_distance_threshold).reshape(h, w)
         with self._downstream_amp():
             return self._aggregate_with_labels(
                 feat_tgt, feat_tgt_deb, tgt_image, ctx, candidate_mask, cluster_labels
@@ -657,15 +679,40 @@ class INSID3(nn.Module):
 
     @torch.no_grad()
     def _build_positional_basis(self, device: str) -> torch.Tensor:
-        """Estimate the positional subspace from a noise image via SVD."""
+        """Estimate the positional subspace from a noise image via SVD.
+
+        The probe forward MUST run in eval mode. This method is called from
+        ``__init__``, where the encoder is still in TRAIN mode (callers only reach
+        ``model.eval()`` after ``build_insid3`` returns), and DINOv3's RoPE applies
+        random, train-ONLY coordinate augmentation -- see
+        ``dinov3/layers/rope_position_encoding.py``'s
+        ``if self.training and self.rescale_coords is not None:`` (likewise
+        jitter_coords / shift_coords), an UNSEEDED ``uniform_()``. This repo's
+        weights carry ``rescale_coords=2``, so in train mode the probe's coords were
+        multiplied by a log-uniform factor in [1/2, 2] on every forward: the SVD
+        basis -- and therefore the debiasing projection applied to EVERY reference
+        and target feature in the pipeline -- came out different on every model
+        build. That made candidate masks, seed selection and the output GeoJSON
+        nondeterministic run-to-run (observed: the same tile's candidate count
+        swinging ~290-540/4096 across identical invocations). eval() restores the
+        deterministic probe this was always meant to be; the original mode is put
+        back so this stays a local, side-effect-free measurement.
+        """
         from torchvision.transforms.functional import normalize
         noise_img = normalize(
             torch.zeros(1, 3, self.image_size, self.image_size),
             mean=self._norm_stats["mean"], std=self._norm_stats["std"],
         ).to(device)
-        noise_fmaps = self.encoder.to(device).get_intermediate_layers(
-            noise_img, n=1, reshape=True
-        )[0]
+        encoder = self.encoder.to(device)
+        was_training = encoder.training
+        encoder.eval()
+        try:
+            with torch.no_grad():
+                noise_fmaps = encoder.get_intermediate_layers(
+                    noise_img, n=1, reshape=True
+                )[0]
+        finally:
+            encoder.train(was_training)
         noise_fmaps = F.normalize(noise_fmaps, p=2, dim=1)
 
         E = einops.rearrange(noise_fmaps, 'b c h w -> c (b h w)')
@@ -715,7 +762,8 @@ class INSID3(nn.Module):
         H, W = tgt_image.shape[-2:]
         up = upsample_mask(mask, H, W, mode=self.mask_upsample_mode)
         if self.mask_refiner == 'crf':
-            up = crf_refine(self._crf, self._crf_band_px, self._crf_p_core, tgt_image, up)
+            up = crf_refine(self._crf, self._crf_band_px, self._crf_p_core, tgt_image, up,
+                             norm_mean=self._norm_stats["mean"], norm_std=self._norm_stats["std"])
         # Resize to original target resolution
         if self.resize_to_orig_size:
             up = upsample_mask(up, self._orig_tgt_size[0], self._orig_tgt_size[1],

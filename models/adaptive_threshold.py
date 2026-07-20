@@ -362,6 +362,129 @@ def otsu(s: np.ndarray, bins: int = 256):
 
 
 # ---------------------------------------------------------------------------
+# Guarded 1D 2-means (cluster-level S_k thresholding -- see seed_strategies.py's
+# _AsymmetricSeedStrategy.aggregate, which uses this in place of Otsu for the
+# Final threshold on the K per-cluster S_k scores)
+# ---------------------------------------------------------------------------
+def _kmeans_1d_two_means(x: np.ndarray, max_iter: int = 100) -> tuple[np.ndarray, np.ndarray]:
+    """Deterministic 1D 2-means (Lloyd's algorithm, numpy only, no sklearn dep).
+
+    Restarts Lloyd's algorithm from a handful of deterministic seed pairs
+    (extremes, quartiles, median) and keeps the lowest-inertia result -- for
+    1D data this matches ``sklearn.cluster.KMeans(n_clusters=2, n_init>=5)``
+    up to label order, without adding a scikit-learn dependency to this
+    module (see its "No third-party deps beyond numpy" note).
+
+    Returns ``(labels, centers)`` with ``labels in {0, 1}`` and ``centers``
+    sorted ascending, so label 1 is always the higher-mean cluster.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    lo, hi = float(x.min()), float(x.max())
+    q25, q50, q75 = np.percentile(x, [25, 50, 75])
+    seed_pairs = [(lo, hi), (q25, q75), (q50, hi), (lo, q50)]
+
+    best_labels, best_centers, best_inertia = None, None, np.inf
+    for c0, c1 in seed_pairs:
+        if c0 == c1:
+            continue
+        centers = np.array([c0, c1], dtype=np.float64)
+        labels = np.zeros(x.shape[0], dtype=np.int64)
+        for _ in range(max_iter):
+            labels = (np.abs(x - centers[1]) < np.abs(x - centers[0])).astype(np.int64)
+            new_centers = np.array([
+                x[labels == 0].mean() if np.any(labels == 0) else centers[0],
+                x[labels == 1].mean() if np.any(labels == 1) else centers[1],
+            ])
+            if np.allclose(new_centers, centers):
+                centers = new_centers
+                break
+            centers = new_centers
+        inertia = float(np.sum((x - centers[labels]) ** 2))
+        if inertia < best_inertia:
+            best_inertia, best_labels, best_centers = inertia, labels, centers
+
+    if best_centers[0] > best_centers[1]:
+        best_centers = best_centers[::-1]
+        best_labels = 1 - best_labels
+    return best_labels, best_centers
+
+
+def kmeans_1d_threshold_guarded(
+    scores: np.ndarray,
+    min_r2: float = 0.60,
+    absolute_bg_veto: float = 0.30,
+    absolute_fg_pass: float = 0.70,
+    return_info: bool = False,
+):
+    """Guarded 1D 2-means selector for a tile's K per-cluster combined scores.
+
+    ``scores`` is S_k, shape (K,) -- one combined score per candidate cluster
+    in the tile (see ``_combine_sk`` / ``_AsymmetricSeedStrategy.aggregate``).
+    Returns a ``(K,)`` boolean keep-mask, replacing the Otsu threshold-compare
+    (``S_k >= otsu(S_k) + FINAL_OTSU_OFFSET``) that used to drive this step.
+
+    Guardrails (checked before clustering, and as a K<3 / weak-split fallback):
+      - absolute background veto: if even the best cluster scores below
+        ``absolute_bg_veto``, drop the whole tile (empty mask).
+      - absolute foreground pass: if even the worst cluster scores above
+        ``absolute_fg_pass``, keep the whole tile.
+      - grey zone / K<3 / weak split (R^2 < ``min_r2``): fall back to a plain
+        midpoint threshold, ``(absolute_bg_veto + absolute_fg_pass) / 2``.
+
+    Otherwise: fit a 1D 2-means split (:func:`_kmeans_1d_two_means`) and, if
+    it explains at least ``min_r2`` of the score variance (a real bimodal
+    split, not two means dropped on unimodal noise), keep the higher-mean
+    cluster's members.
+
+    ``return_info=True`` additionally returns a diagnostics dict (for callers
+    like the ridgeline/heatmap visualizers that want to show WHICH branch
+    fired without re-deriving it): ``reason`` (one of ``"bg_veto"``,
+    ``"fg_pass"``, ``"midpoint_fallback"``, ``"kmeans_split"``), ``r2``
+    (``None`` unless a 2-means fit actually ran), ``centers`` (``None``
+    unless a fit ran), and ``applied_thr`` (the scalar decision boundary --
+    the midpoint threshold, or the midpoint between the two fitted centers
+    for ``"kmeans_split"`` since a 1D 2-means assignment is exactly a
+    threshold at that midpoint; ``None`` for ``"bg_veto"``/``"fg_pass"``,
+    which have no single crossing point -- everything or nothing is kept
+    regardless of where the mass sits).
+    """
+    scores = np.asarray(scores, dtype=np.float64).ravel()
+    K = scores.shape[0]
+    midpoint_thresh = (absolute_bg_veto + absolute_fg_pass) / 2.0
+
+    def _finish(mask: np.ndarray, reason: str, r2=None, centers=None, applied_thr=None):
+        if not return_info:
+            return mask
+        return mask, {"reason": reason, "r2": r2, "centers": centers, "applied_thr": applied_thr}
+
+    if K < 3:
+        if np.max(scores) < absolute_bg_veto:
+            return _finish(np.zeros(K, dtype=bool), "bg_veto")
+        if np.min(scores) > absolute_fg_pass:
+            return _finish(np.ones(K, dtype=bool), "fg_pass")
+        return _finish(scores >= midpoint_thresh, "midpoint_fallback", applied_thr=midpoint_thresh)
+
+    if np.max(scores) < absolute_bg_veto:
+        return _finish(np.zeros(K, dtype=bool), "bg_veto")
+    if np.min(scores) > absolute_fg_pass:
+        return _finish(np.ones(K, dtype=bool), "fg_pass")
+
+    labels, centers = _kmeans_1d_two_means(scores)
+    ss_total = np.sum((scores - scores.mean()) ** 2)
+    ss_within = np.sum((scores - centers[labels]) ** 2)
+    r2 = 1.0 - ss_within / (ss_total + 1e-6)
+
+    if r2 < min_r2:
+        return _finish(scores >= midpoint_thresh, "midpoint_fallback", r2=r2, centers=centers,
+                        applied_thr=midpoint_thresh)
+
+    # centers sorted ascending -> label 1 is the high cluster; a 1D 2-means
+    # nearest-center assignment is exactly a threshold at the two centers' midpoint.
+    return _finish(labels == 1, "kmeans_split", r2=r2, centers=centers,
+                    applied_thr=float(centers.mean()))
+
+
+# ---------------------------------------------------------------------------
 # strategy registry: method name -> callable(s) -> (threshold, info)
 # ("auto" is not here -- it composes these voters with consensus-rescue logic
 #  inside segment_scores). Mirrors the function-based strategy registry in

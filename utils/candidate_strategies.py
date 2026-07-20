@@ -30,6 +30,29 @@ from utils import insid3_logging
 logger = logging.getLogger(__name__)
 
 
+def target_grid_hw(feat_tgt_deb: torch.Tensor) -> tuple[int, int]:
+    """(h, w) of the TARGET feature grid, derived dynamically from the tensor itself.
+
+    DINOv3 emits exactly one patch token per ``patch_size``x``patch_size`` pixel
+    block, so the encoder's own output is already
+    ``(target_image_height // patch_size, target_image_width // patch_size)`` --
+    e.g. 1024/16 = 64 at the default ``image_size``. Reading it off the tensor
+    tracks any ``image_size``/patch-size change automatically, with no hardcoded
+    64 and no arithmetic to keep in sync.
+
+    Why not ``ctx["h"]/ctx["w"]``: those are the ANCHOR (reference) grid dims
+    -- ``ha``/``wa`` -- set from ``feat_refs_deb.shape`` in
+    ``INSID3._build_reference_context``. They EQUAL the target's only because
+    ``utils.data.build_transform`` resizes both the reference and the target to
+    the same square ``image_size``; nothing about the target path guarantees it.
+    Using the anchor's dims to reshape a target grid is therefore correct only by
+    that coincidence -- if the two sides ever differ (a non-square target, a
+    reference encoded at another resolution) it would silently mis-shape or throw.
+    Target-grid consumers call THIS; ``ctx["ha"]/["wa"]`` stay the anchor's.
+    """
+    return int(feat_tgt_deb.shape[-2]), int(feat_tgt_deb.shape[-1])
+
+
 # ──────── Reference feature banks / ANN indices (target-independent) ────────
 
 def build_bg_bank(feat_refs_deb: torch.Tensor, ref_masks: torch.Tensor) -> torch.Tensor | None:
@@ -133,10 +156,11 @@ class VoteStrategy(CandidateStrategy):
         return {}
 
     def locate(self, feat_tgt_deb, ctx):
-        feat_refs_deb = ctx["feat_refs_deb"].unsqueeze(0)  # (1, S, C, h, w)
+        feat_refs_deb = ctx["feat_refs_deb"].unsqueeze(0)  # (1, S, C, ha, wa)
+        h, w = target_grid_hw(feat_tgt_deb)  # target grid, not the anchor's
         return self._vote(
             feat_refs_deb, ctx["ref_masks"], feat_tgt_deb, ctx["ref_prototype"],
-            ctx["h"], ctx["w"], ref_indices=ctx.get("ref_indices"),
+            h, w, ref_indices=ctx.get("ref_indices"),
         )
 
     def _vote(self, feat_refs_deb, ref_masks, feat_tgt_deb, ref_prototype, h, w, ref_indices=None):
@@ -212,10 +236,11 @@ class ContrastiveStrategy(CandidateStrategy):
         return {}
 
     def locate(self, feat_tgt_deb, ctx):
-        feat_refs_deb = ctx["feat_refs_deb"].unsqueeze(0)  # (1, S, C, h, w)
+        feat_refs_deb = ctx["feat_refs_deb"].unsqueeze(0)  # (1, S, C, ha, wa)
+        h, w = target_grid_hw(feat_tgt_deb)  # target grid, not the anchor's
         return self._contrastive(
             feat_refs_deb, ctx["ref_masks"], feat_tgt_deb, ctx["ref_prototype"],
-            ctx["h"], ctx["w"], bg_index=ctx.get("bg_index"),
+            h, w, bg_index=ctx.get("bg_index"),
         )
 
     def _contrastive(self, feat_refs_deb, ref_masks, feat_tgt_deb, ref_prototype, h, w, bg_index=None):
@@ -462,7 +487,8 @@ class HybridClusterTBSStrategy(CandidateStrategy):
             raise ValueError(
                 "hybrid_cluster_tbs requires background reference patches, but the "
                 "background bank is empty (references contain no mask==0 region).")
-        h, w, C = ctx["h"], ctx["w"], ctx["C"]
+        C = ctx["C"]
+        h, w = target_grid_hw(feat_tgt_deb)  # target grid, not the anchor's
         scorer = ctx["hct_strategy"]
         query = feat_tgt_deb[0].reshape(C, -1).T  # (h*w, C), on-device torch tensor
         # fp32 to match the external reference (its compute_scores runs outside any
@@ -471,10 +497,16 @@ class HybridClusterTBSStrategy(CandidateStrategy):
             scores = scorer.compute_scores(
                 query, ctx["hct_support_features"], ctx["hct_support_mask"], bg_bank,
                 model.bg_beta, model.bg_top_k, model.shield_lambda, model.penalty_power,
+                hybrid_alpha=getattr(model, "hybrid_alpha", 0.0),
             )
         from utils.gmm_threshold import analyze_scores
         s = scores.detach().to(torch.float64).cpu().numpy().ravel()
-        analysis = analyze_scores(s)  # ks=(2,3,4) default, same as the external pipeline
+        # spatial_shape=(h, w) turns on the pre-GMM 3x3 median smoothing (see
+        # ANALYZE_SCORES_SMOOTH): within-mode noise is averaged away, at the
+        # cost of pulling patches near a real score boundary toward whichever
+        # side is locally more common; the min_score floor + GMM assignment
+        # are what gate the final selection.
+        analysis = analyze_scores(s, spatial_shape=(h, w))
         selected = (analysis["selected"] if analysis is not None
                     else np.zeros(h * w, dtype=bool))
         candidate_mask = torch.as_tensor(
@@ -515,7 +547,8 @@ class SpatialTrapStrategy(CandidateStrategy):
         The purified anchors (``ref_flat``, ``purified_in_ref``) were precomputed once
         in ``_build_reference_context``.
         """
-        h, w, C = ctx["h"], ctx["w"], ctx["C"]
+        C = ctx["C"]
+        h, w = target_grid_hw(feat_tgt_deb)  # target grid, not the anchor's
         ref_flat = ctx["ref_flat"]                # (N_ref, C), L2-normalized
         purified_in_ref = ctx["purified_in_ref"]  # (N_ref,) bool
         tgt = F.normalize(feat_tgt_deb[0].reshape(C, -1).T, p=2, dim=1)  # (h*w, C)

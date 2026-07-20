@@ -194,9 +194,65 @@ def _responsibilities(s: np.ndarray, mu: np.ndarray, var: np.ndarray, pi: np.nda
     return r / r.sum(axis=1, keepdims=True)
 
 
-def analyze_scores(s: np.ndarray, ks: tuple[int, ...] = (2, 3, 4)) -> dict | None:
+# Hard floor on the candidate score itself: even a patch hard-assigned to the
+# highest-mean GMM component is only ever selected if its raw score also
+# clears this bar. Protects against a degenerate fit (e.g. a near-empty tile
+# where the "foreground" component's mean sits barely above background)
+# hard-assigning low-confidence patches as candidates just because they won
+# the responsibility argmax. 0.0 would recover the old GMM-only behavior.
+ANALYZE_SCORES_MIN_SCORE = 0.25
+
+# Pre-GMM spatial smoothing: a 3x3 MEDIAN filter applied to the score map
+# (reshaped to its (H, W) patch grid) BEFORE it's raveled and fit. Within a
+# mode it averages away noise like the bilateral filter it replaced, but has
+# no range/color term -- it doesn't distinguish a real foreground/background
+# edge from noise, so patches within one step of a boundary get pulled toward
+# whichever side is locally more common. Lone-noise suppression on the
+# selection itself still rests on the ANALYZE_SCORES_MIN_SCORE floor + the GMM
+# component assignment (and, for the final mask, the downstream seed/
+# aggregation vetoes). Only applied when a caller passes ``spatial_shape``
+# (opt-in: this function is also used on already-1D pooled scores with no
+# natural 2D layout). False = off.
+ANALYZE_SCORES_SMOOTH = True
+
+
+def _median_filter_3x3(img: np.ndarray) -> np.ndarray:
+    """3x3 median filter for a small 2D score grid (pure NumPy).
+
+    Edge handling replicates the border (matches the bilateral filter this
+    replaced). O(9 · H·W) with vectorized shifts -- trivial for the 64x64
+    patch grids this smooths, and keeps this module free of an OpenCV/
+    scikit-image dependency.
+    """
+    padded = np.pad(img, 1, mode="edge")
+    H, W = img.shape
+    stack = np.stack(
+        [padded[dy:dy + H, dx:dx + W] for dy in range(3) for dx in range(3)],
+        axis=0,
+    )
+    return np.median(stack, axis=0)
+
+
+def analyze_scores(s: np.ndarray, ks: tuple[int, ...] = (2, 3, 4),
+                    min_score: float = ANALYZE_SCORES_MIN_SCORE,
+                    spatial_shape: tuple[int, int] | None = None,
+                    smooth: bool = ANALYZE_SCORES_SMOOTH) -> dict | None:
     """BIC-select k in `ks`, hard-assign every patch to its most-responsible
-    component, and take the highest-mean component as foreground.
+    component, and take the highest-mean component as foreground -- gated by
+    a hard minimum on the raw score (``min_score``, default
+    ``ANALYZE_SCORES_MIN_SCORE``): a patch must BOTH win the component
+    argmax AND score >= ``min_score`` to be selected.
+
+    When ``spatial_shape=(H, W)`` is given (H*W must equal ``s.size``) and
+    ``smooth`` is True (default ``ANALYZE_SCORES_SMOOTH``), ``s`` is reshaped
+    to its patch grid and passed through a 3x3 median filter BEFORE fitting/
+    thresholding -- see ``ANALYZE_SCORES_SMOOTH``'s docstring for why. The GMM
+    fit, hard-assignment, and ``min_score`` gate all then run on the SMOOTHED
+    array, not the raw one; the smoothed array is also returned (as
+    ``"smoothed_scores"``) so callers that want to visualize it don't need to
+    recompute the filter themselves. ``spatial_shape=None`` (default) skips
+    smoothing entirely -- unchanged behavior for callers with no natural 2D
+    layout (e.g. scores already pooled across tiles).
 
     This is the "component-assignment" foreground selector (no Bayes-crossing
     threshold, no presence gate, no calibration offset) shared by the
@@ -207,6 +263,12 @@ def analyze_scores(s: np.ndarray, ks: tuple[int, ...] = (2, 3, 4)) -> dict | Non
     selections match bit-for-bit. Keep it here (torch-free) as the single
     source of truth; do not fork a second copy.
     """
+    s = np.asarray(s, dtype=np.float64).ravel()
+    if spatial_shape is not None and smooth:
+        H, W = spatial_shape
+        if H * W != s.size:
+            raise ValueError(f"spatial_shape {spatial_shape} (H*W={H * W}) doesn't match s.size={s.size}")
+        s = _median_filter_3x3(s.reshape(H, W)).ravel()
     gmm = fit_gmm_auto(s, ks=ks)
     if gmm is None:
         return None
@@ -215,12 +277,13 @@ def analyze_scores(s: np.ndarray, ks: tuple[int, ...] = (2, 3, 4)) -> dict | Non
     hard_labels = resp.argmax(axis=1)
     fg_idx = k - 1  # mu is sorted ascending -> highest mean is last
     dominant_idx = int(np.argmax(pi))
-    selected = hard_labels == fg_idx
+    selected = (hard_labels == fg_idx) & (s >= min_score)
     bayes_crossing = _gauss_crossing(mu[k - 2], var[k - 2], pi[k - 2], mu[k - 1], var[k - 1], pi[k - 1])
     return {
+        "smoothed_scores": s,
         "gmm": gmm, "mu": mu, "var": var, "pi": pi, "k": k,
         "hard_labels": hard_labels, "fg_idx": fg_idx, "dominant_idx": dominant_idx,
-        "selected": selected, "bayes_crossing": bayes_crossing,
+        "selected": selected, "bayes_crossing": bayes_crossing, "min_score": min_score,
     }
 
 

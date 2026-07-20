@@ -21,18 +21,19 @@ thresholds fit fresh per tile on the continuous score itself — no fixed
      inclusive than the natural valley, since Phase 4 pulls good "fringe"
      clusters back in via ``s_intra`` rather than admitting them as anchors
      directly.
-  2. **Final Otsu** (in ``_AsymmetricSeedStrategy.aggregate``): a histogram
-     Otsu (max between-class variance) threshold + ``FINAL_OTSU_OFFSET``
-     purity margin (default ``0.0`` = the natural Otsu cut, no bias) on the
-     final combined score ``S_k``, thresholding the fully-aggregated
-     continuous score. Because this Otsu fits fresh on a single tile's ``S_k``
-     with no cross-tile prior, its raw cut is caged by three sanity clamps
-     (``FINAL_OTSU_MIN_THRESHOLD`` / ``FINAL_OTSU_MAX_THRESHOLD`` /
-     ``FINAL_OTSU_DEAD_TILE_MAX``, see their definitions) rather than trusted
-     directly: a sparse tile's near-zero cut is floored up so noise can't
-     cross it, a dense tile's aggressively-high cut is capped down so it can't
-     cannibalize real fringe clusters, and a tile whose best candidate can't
-     plausibly be foreground skips Otsu entirely.
+  2. **Guarded 1D 2-means** (in ``_AsymmetricSeedStrategy.aggregate``, see
+     ``models.adaptive_threshold.kmeans_1d_threshold_guarded``): a per-tile 1D
+     2-means split of the final combined score ``S_k``, gated by two absolute
+     score bounds and an R^2 (explained-variance) floor rather than a bare
+     Otsu cut -- fitting fresh on a single tile's ``S_k`` with no cross-tile
+     prior, an unguarded split has no way to know whether a lone mode is
+     background or foreground. ``KMEANS_ABSOLUTE_BG_VETO`` drops the whole
+     tile when even its best cluster can't plausibly be foreground;
+     ``KMEANS_ABSOLUTE_FG_PASS`` keeps the whole tile when even its worst
+     cluster is already confidently foreground; otherwise the 2-means split is
+     trusted only if it explains at least ``KMEANS_MIN_R2`` of the score
+     variance (a real bimodal separation, not two means dropped on unimodal
+     noise) -- below that it falls back to a plain midpoint threshold.
 
 ``S_k`` is combined via a pluggable ``sk_fusion_method`` (see ``build_seed_strategy``
 / the owning model's ``sk_fusion_method`` config):
@@ -51,10 +52,9 @@ thresholds fit fresh per tile on the continuous score itself — no fixed
 The Seed GMM falls back to the single argmax cluster when it can't fit (too few
 matched clusters) or finds no prominent foreground mode — the same "at least
 one seed" guarantee the old fixed thresholds provided via their own fallback.
-The Final Otsu step degenerates to seeds-only (``keep_local`` all-False before
-the seed union) in two cases: too few matched clusters (<8) for a histogram to
-be built, or the Dead Tile Veto firing because even the best ``S_k`` in the
-tile is below ``FINAL_OTSU_DEAD_TILE_MAX``.
+The Final threshold step degenerates to seeds-only (``keep_local`` all-False
+before the seed union) when ``KMEANS_ABSOLUTE_BG_VETO`` fires because even the
+best ``S_k`` in the tile can't plausibly be foreground.
 
 Strategies hold a back-reference to the owning ``INSID3`` model and read its
 live-tunable config (``merge_threshold`` / ``bg_beta`` / …) at call time.
@@ -69,31 +69,36 @@ import torch
 import torch.nn.functional as F
 
 from utils.clustering import compute_cluster_prototypes
-from utils.patch_scoring_strategies import aggregate_shielded_penalty
+from utils.patch_scoring_strategies import (
+    aggregate_shielded_penalty, blended_positive_part, DEFAULT_CHUNK_SIZE, DEFAULT_EPS,
+)
 
 # Additive purity offset for the Seed GMM (see module docstring, point 1).
 # Positive -> stricter than the natural valley, on purpose: a seed anchor
 # should be near-certain foreground, not merely "above the fold".
 SEED_GMM_OFFSET = 0.15
 
-# Additive purity offset for the Final Otsu cut (see module docstring, point 2).
-# 0.0 = the natural Otsu split, no bias.
-FINAL_OTSU_OFFSET = 0.0
+# Guardrails for the Final threshold's guarded 1D 2-means split (see module
+# docstring, point 2, and models.adaptive_threshold.kmeans_1d_threshold_guarded):
+#   - KMEANS_ABSOLUTE_BG_VETO: if even the tile's best S_k is below this, drop
+#     the whole tile -- a 2-means split would otherwise still bisect pure noise.
+#   - KMEANS_ABSOLUTE_FG_PASS: if even the tile's worst S_k is above this, keep
+#     the whole tile -- everything is already confidently foreground.
+#   - KMEANS_MIN_R2: the 2-means split is only trusted if it explains at least
+#     this fraction of the S_k variance (a real bimodal separation); below it,
+#     falls back to a plain midpoint threshold between the two guard bounds.
+KMEANS_ABSOLUTE_BG_VETO = 0.30
+KMEANS_ABSOLUTE_FG_PASS = 0.70
+KMEANS_MIN_R2 = 0.60
 
-# Sanity clamps on the Final Otsu cut. Unlike the module-level "otsu" voting
-# method (which runs over a whole interaction), this Otsu fits fresh on each
-# tile's own S_k histogram -- with no cross-tile prior, it has no way to know
-# whether a lone mode is background or foreground, so it must be caged:
-#   - Sparse Tile Floor: on a near-empty tile Otsu bisects noise near zero and
-#     drags the cut down with it -- clamp it back up so noise can't cross.
-#   - Dense Tile Ceiling: on an all-foreground tile Otsu still tries to split
-#     the one mode in half and cannibalizes real fringe clusters -- clamp it
-#     back down so it can't cut into the foreground.
-#   - Dead Tile Veto: if even the best candidate in the tile is below this,
-#     skip Otsu entirely rather than let it hallucinate a split in pure noise.
-FINAL_OTSU_MIN_THRESHOLD = 0.15
-FINAL_OTSU_MAX_THRESHOLD = 0.40
-FINAL_OTSU_DEAD_TILE_MAX = 0.20
+# Softening exponent applied to the area weight before it multiplies S_k (see
+# module docstring / _AsymmetricSeedStrategy.aggregate): area_weight**AREA_WEIGHT_DELTA.
+# 1.0 = raw candidate-coverage fraction (aggressive bleed veto); lower values
+# pull the weight toward 1.0 so small, sparsely-covered satellite targets (a
+# car flagged by only 1 of 9 merged-cluster pixels) aren't crushed alongside
+# genuine cluster bleed (a roof dragging a whole roof+parking-lot cluster up).
+# 0.5 (sqrt) was chosen as the documented middle ground: 0.16 -> 0.40.
+AREA_WEIGHT_DELTA = 0.5
 
 # Blend weight for the additive S_k combination (see module docstring): S_k =
 # (1-OMEGA)*s_patch_k + OMEGA*s_intra_k. 0.35 weights the semantic s_patch
@@ -251,6 +256,18 @@ class _AsymmetricSeedStrategy(SeedStrategy):
         else:
             # Positive part: max cosine similarity to ANY purified centroid.
             positive = (protos_matched @ valid_centroids.T).max(dim=1).values  # (M,)
+        # Same positive_part_hybrid blend as the hybrid_cluster_tbs candidate scorer
+        # (utils.patch_scoring_strategies.blended_positive_part): positive^(1-a) *
+        # sim_global^a, where sim_global is each matched cluster's cosine similarity
+        # to the SAME single global_mean anchor the penalty shield below already
+        # uses -- not a second, independent global prototype. alpha<=0 (the model
+        # default) is a no-op. global_mean is populated whenever this strategy runs
+        # (_needs_purification() is true for star/multi_anchor), but guard anyway.
+        hybrid_alpha = getattr(self.model, "hybrid_alpha", 0.0)
+        if hybrid_alpha > 0.0 and global_mean is not None:
+            positive, _sim_global = blended_positive_part(
+                protos_matched, positive, global_mean.unsqueeze(0), hybrid_alpha,
+                DEFAULT_CHUNK_SIZE, DEFAULT_EPS)
         if bg_bank is None or bg_bank.shape[0] == 0 or global_mean is None:
             return positive
         bg = F.normalize(bg_bank, p=2, dim=1)                       # (N_bg, C)
@@ -285,11 +302,18 @@ class _AsymmetricSeedStrategy(SeedStrategy):
         ANY seed, so a candidate survives if it structurally matches one mode. The
         final mask is the union of the seed clusters and every candidate cluster
         whose ``S_k`` (combined via the model's ``sk_fusion_method`` -- ``"additive"``
-        or ``"multiplicative"``, see module docstring) clears a Final-Otsu
-        threshold + ``FINAL_OTSU_OFFSET`` fit fresh on ``S_k`` itself
-        (no fixed ``seed_alpha``). No area weighting.
+        or ``"multiplicative"``, see module docstring) survives the guarded 1D
+        2-means split (see module docstring point 2 /
+        ``models.adaptive_threshold.kmeans_1d_threshold_guarded``) fit fresh on
+        ``S_k`` itself (no fixed ``seed_alpha``). ``S_k`` is then scaled by a
+        softened area weight (candidate-covered fraction of the cluster, see
+        ``AREA_WEIGHT_DELTA``) before that split -- a veto against Cluster
+        Bleed. Seeds are unioned in regardless of their post-weight ``S_k``.
         """
         device = cluster_labels.device
+        # Diagnostics for external capture tooling (dev/insid3_candidate_score_capture):
+        # reset first so an early return never leaves a previous tile's values behind.
+        self.last_diagnostics = None
         matched_mask = candidate_mask & (cluster_labels >= 0)
         if matched_mask.sum() == 0:
             return candidate_mask
@@ -310,29 +334,52 @@ class _AsymmetricSeedStrategy(SeedStrategy):
         matched_orig = orig_protos[matched_ids]                     # (M, C)
         s_intra = (matched_orig @ seed_protos.T).max(dim=1).values  # (M,) max-pool over seeds
 
-        # Combined score → union of seeds and clusters passing the Final Otsu
-        # threshold (max between-class variance on the S_k histogram) +
-        # FINAL_OTSU_OFFSET. offset=0.0 (module default) = the natural Otsu split.
-        # Otsu has no "no foreground" gate (unlike the Seed GMM's presence gate),
-        # so this always returns a finite cut when there are >=8 matched clusters;
-        # seeds are unioned in regardless via keep_local[seed_local] = True below.
-        #
-        # Sanity clamps (see FINAL_OTSU_MIN/MAX_THRESHOLD, FINAL_OTSU_DEAD_TILE_MAX
-        # above): this Otsu fits fresh per tile with no cross-tile prior, so its
-        # unclamped cut is dangerous at both extremes -- near-zero on a sparse
-        # tile (noise crosses the line) and cannibalizing-high on a dense one
-        # (real fringe clusters get cut). The dead-tile veto short-circuits Otsu
-        # entirely when the tile's best candidate can't plausibly be foreground.
+        # Combined score → union of seeds and clusters passing the guarded 1D
+        # 2-means split (models.adaptive_threshold.kmeans_1d_threshold_guarded,
+        # see module docstring point 2 / KMEANS_ABSOLUTE_BG_VETO / _FG_PASS /
+        # _MIN_R2 above). Unlike Otsu, this has a genuine "no foreground" gate
+        # (KMEANS_ABSOLUTE_BG_VETO) baked in, so a sparse/noise-only tile drops
+        # cleanly to an empty keep-set instead of bisecting the noise; seeds
+        # are unioned in regardless via keep_local[seed_local] = True below.
         S_k = _combine_sk(s_patch, s_patch_pos, s_intra, self.model.sk_fusion_method)  # (M,)
+
+        # Area weight: candidate-covered fraction of each matched cluster, softened
+        # by AREA_WEIGHT_DELTA (see module docstring) -- a geometric veto against
+        # Cluster Bleed (a candidate-aligned sub-region dragging a much larger,
+        # semantically-mixed cluster above threshold) without zeroing out clusters
+        # the sparse hybrid_cluster_tbs candidate mask only partially covers.
+        all_ids, all_counts = cluster_labels[cluster_labels >= 0].unique(return_counts=True)
+        total_by_id = torch.zeros(K, device=device)
+        total_by_id[all_ids] = all_counts.float()
+        cand_ids, cand_counts = cluster_labels[matched_mask].unique(return_counts=True)
+        cand_by_id = torch.zeros(K, device=device)
+        cand_by_id[cand_ids] = cand_counts.float()
+        area_weight = (cand_by_id[matched_ids] / total_by_id[matched_ids]).clamp(0.0, 1.0)
+        S_k = S_k * area_weight.clamp_min(1e-6).pow(AREA_WEIGHT_DELTA)
+
         S_k_np = S_k.detach().to(torch.float64).cpu().numpy()
-        if float(S_k_np.max()) < FINAL_OTSU_DEAD_TILE_MAX:
-            keep_local = torch.zeros_like(S_k, dtype=torch.bool)
-        else:
-            from models.adaptive_threshold import otsu  # lazy: see _gmm_seed_indices
-            final_thr = otsu(S_k_np) + FINAL_OTSU_OFFSET
-            final_thr = min(max(final_thr, FINAL_OTSU_MIN_THRESHOLD), FINAL_OTSU_MAX_THRESHOLD)
-            keep_local = S_k >= float(final_thr)
+        from models.adaptive_threshold import kmeans_1d_threshold_guarded  # lazy: see _gmm_seed_indices
+        keep_local_np, kmeans_info = kmeans_1d_threshold_guarded(
+            S_k_np, min_r2=KMEANS_MIN_R2,
+            absolute_bg_veto=KMEANS_ABSOLUTE_BG_VETO, absolute_fg_pass=KMEANS_ABSOLUTE_FG_PASS,
+            return_info=True,
+        )
+        keep_local = torch.from_numpy(keep_local_np).to(device=device)
         keep_local[seed_local] = True                               # seeds always kept
+
+        # Stash the per-matched-cluster seed-stage scores for external capture
+        # tooling (dev/insid3_candidate_score_capture reads this right after
+        # aggregate() returns, on the same thread). S_k is the area-weighted
+        # value the Final threshold actually split above; kmeans_info carries
+        # which branch fired (see kmeans_1d_threshold_guarded's return_info).
+        self.last_diagnostics = {
+            "matched_ids": matched_ids.detach(),
+            "s_patch": s_patch.detach(),
+            "s_intra": s_intra.detach(),
+            "S_k": S_k.detach(),
+            "seed_local": seed_local.detach(),
+            "kmeans_info": kmeans_info,
+        }
         keep_ids = matched_ids[keep_local]
 
         keep_set = torch.zeros(K, dtype=torch.bool, device=device)
