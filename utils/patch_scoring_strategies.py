@@ -717,6 +717,35 @@ class HybridGlobalTBSStrategy(ScoringStrategy):
 
 # ─────────────────────────────── Strategy E ───────────────────────────────
 
+def blended_positive_part(query_features, positive_part, ref_mean, alpha: float,
+                          chunk_size: int, eps: float = DEFAULT_EPS):
+    """positive_part_hybrid = positive_part^(1-alpha) * sim_global^alpha, a geometric-
+    mean blend of the multi-modal per-cluster-centroid ``positive_part`` with
+    ``sim_global`` -- each query patch's cosine similarity to the single GLOBAL
+    foreground prototype ``ref_mean`` (the same anchor the penalty shield already
+    uses, see ``HybridClusterTBSStrategy.compute_scores``). alpha=0 is a no-op
+    (returns positive_part unchanged, sim_global not computed). Cosine similarities
+    can be negative, where a fractional power is ill-defined, so both terms are
+    clamped to >=0 before the blend (same ReLU convention ``aggregate_shielded_penalty``
+    already uses) -- a patch that's anti-correlated with either anchor contributes 0,
+    not a complex/NaN value. Backend-preserving: torch in / torch out, NumPy in /
+    NumPy out. Returns (positive_part_hybrid, sim_global_or_None).
+    """
+    if alpha <= 0.0:
+        return positive_part, None
+    if _is_torch_tensor(query_features):
+        sim_global = max_similarity_to_bank_t(query_features, ref_mean, chunk_size, eps)
+        pos_nn = positive_part.clamp_min(0.0)
+        sim_nn = sim_global.clamp_min(0.0)
+        blended = pos_nn.pow(1.0 - alpha) * sim_nn.pow(alpha)
+    else:
+        sim_global = max_similarity_to_bank(query_features, ref_mean, chunk_size, eps)
+        pos_nn = np.clip(positive_part, 0.0, None)
+        sim_nn = np.clip(sim_global, 0.0, None)
+        blended = np.power(pos_nn, 1.0 - alpha) * np.power(sim_nn, alpha)
+    return blended, sim_global
+
+
 class HybridClusterTBSStrategy(ScoringStrategy):
     """Asymmetric TBS with a multi-modal anchor: the same agglomerative-cluster
     centroids as Strategy C, used both as the positive-match bank and as a
@@ -729,8 +758,10 @@ class HybridClusterTBSStrategy(ScoringStrategy):
         self.cluster_distance_threshold = cluster_distance_threshold
         self._centroid_cache = _IdentityCache()
         self._shield_cache = _IdentityCache()
+        self._ref_mean_cache = _IdentityCache()
 
-    def compute_scores(self, query_features, support_features, support_mask, bg_bank, beta, k, lam=1.0, penalty_power=1.0):
+    def compute_scores(self, query_features, support_features, support_mask, bg_bank, beta, k,
+                       lam=1.0, penalty_power=1.0, hybrid_alpha: float = 0.0):
         if _is_torch_tensor(query_features):
             # See Strategy C: clustering stays outside autocast (CPU/scipy round
             # trip), memoized the same way -- shared cache instance methodology,
@@ -748,6 +779,7 @@ class HybridClusterTBSStrategy(ScoringStrategy):
                 # foreground + bg_bank, not the query.
                 shield_key = (id(support_features), id(support_mask), id(bg_bank))
                 shield_per_bg = self._shield_cache.get(shield_key)
+                ref_mean = self._ref_mean_cache.get(shield_key)
                 if shield_per_bg is None:
                     fg_features = support_features[support_mask.bool()]
                     if fg_features.shape[0] == 0:
@@ -755,6 +787,10 @@ class HybridClusterTBSStrategy(ScoringStrategy):
                     ref_mean = fg_features.mean(dim=0, keepdim=True)
                     shield_per_bg = cosine_similarity_matrix_t(ref_mean, bg_bank, self.eps)[0]  # [N_bg]
                     self._shield_cache.set(shield_key, shield_per_bg)
+                    self._ref_mean_cache.set(shield_key, ref_mean)
+
+                positive_part, _sim_global = blended_positive_part(
+                    query_features, positive_part, ref_mean, hybrid_alpha, self.chunk_size, self.eps)
 
                 fwd_idx, fwd_sim = topk_similarities_t(query_features, bg_bank, k, self.chunk_size, self.eps)
                 shield = shield_per_bg[fwd_idx]
@@ -776,6 +812,7 @@ class HybridClusterTBSStrategy(ScoringStrategy):
         positive_part = max_similarity_to_bank(query_features, centroids, self.chunk_size, self.eps)
 
         shield_per_bg = self._shield_cache.get(shield_key)
+        ref_mean = self._ref_mean_cache.get(shield_key)
         if shield_per_bg is None:
             # Cached ONCE upfront (independent of any query patch): cos(ref_mean, bg_bank),
             # where ref_mean is the single GLOBAL mean of the masked foreground support
@@ -788,6 +825,10 @@ class HybridClusterTBSStrategy(ScoringStrategy):
             ref_mean = fg_features.mean(axis=0, keepdims=True)
             shield_per_bg = cosine_similarity_matrix(ref_mean, bg_bank, self.eps)[0]  # [N_bg]
             self._shield_cache.set(shield_key, shield_per_bg)
+            self._ref_mean_cache.set(shield_key, ref_mean)
+
+        positive_part, _sim_global = blended_positive_part(
+            query_features, positive_part, ref_mean, hybrid_alpha, self.chunk_size, self.eps)
 
         fwd_idx, fwd_sim = topk_similarities(query_features, bg_bank, k, self.chunk_size, self.eps)
         shield = shield_per_bg[fwd_idx]

@@ -44,8 +44,15 @@ def init_crf(image_size: int, device: str) -> tuple:
 
 
 @torch.no_grad()
-def crf_refine(crf_module, band_px: int, p_core: float, tgt_image: torch.Tensor, init_mask: torch.Tensor) -> torch.Tensor:
-    """Refine a binary mask using GPU CRF on a narrow band around the boundary."""
+def crf_refine(
+    crf_module, band_px: int, p_core: float, tgt_image: torch.Tensor, init_mask: torch.Tensor,
+    norm_mean: list[float] = (0.485, 0.456, 0.406), norm_std: list[float] = (0.229, 0.224, 0.225),
+) -> torch.Tensor:
+    """Refine a binary mask using GPU CRF on a narrow band around the boundary.
+
+    norm_mean/norm_std must match whatever normalization encoded tgt_image, so the
+    denormalized image fed to the CRF's bilateral pairwise term is correctly scaled.
+    """
     from utils.data import denormalize
     device = tgt_image.device
     H, W = init_mask.shape
@@ -73,7 +80,7 @@ def crf_refine(crf_module, band_px: int, p_core: float, tgt_image: torch.Tensor,
     logit_fg = torch.logit(prob_fg.clamp(1e-6, 1 - 1e-6))
     logits = torch.stack([-logit_fg, logit_fg], dim=0).unsqueeze(0).contiguous()
 
-    img01 = denormalize(tgt_image[0]).clamp(0, 1).unsqueeze(0)
+    img01 = denormalize(tgt_image[0], norm_mean, norm_std).clamp(0, 1).unsqueeze(0)
     logits_ref = crf_module(img01.to(device=device, dtype=torch.float32), logits)
 
     mask_crf = logits_ref[0, 1] > logits_ref[0, 0]

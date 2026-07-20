@@ -246,6 +246,43 @@ cd ..
 ```
 This should result in 6363 images  (`val/images/`) and 6363 masks (`val/semantic_png/`).
 
+### 🛰️ LoveDA
+
+Unlike the other datasets above, LoveDA is **not** used in its raw downloaded layout — it goes
+through a one-time preparation step (in the parent `ai-dino` repo, not this submodule) that
+selects a fixed reference-image pool and freezes it on disk, so repeated benchmark runs never
+touch the source data again.
+
+1. Download the raw dataset (Kaggle, manual — requires a Kaggle account/API token):
+   ```bash
+   kaggle datasets download -d mohammedjaveed/loveda-dataset -p loveda_raw --unzip
+   ```
+   Expected raw layout: `loveda_raw/<Train|Val>/<Rural|Urban>/{images_png,masks_png}/*.png`
+   (1024×1024 PNGs, already patch-size aligned — no retiling needed).
+
+2. Run the one-time prep script from the `ai-dino` repo root (see
+   `sample_inputs/loveda_prep_config.json`):
+   ```bash
+   python utils/loveda_dataset_prep.py --config sample_inputs/loveda_prep_config.json
+   ```
+   This pools every `(image, mask)` pair across the requested splits/domains, embeds each image
+   with the DINOv3 sat493m backbone, selects a fixed reference pool (`reference_selection`:
+   `"diverse"` farthest-point sampling or `"random"`, default 100 images), and writes:
+   ```
+   <data_root>/LoveDA/manifest.json
+   <data_root>/LoveDA/references/{images,masks}/
+   <data_root>/LoveDA/targets/{images,masks}/
+   ```
+   Re-running against an existing `<data_root>/LoveDA/` is refused unless `overwrite: true` is
+   set in the config — the split is meant to stay fixed across every later benchmark run.
+
+3. Point `--data-root` at the directory containing `LoveDA/` (i.e. the `data_root` from step 2)
+   when running `inference_segmentation.py --dataset loveda` or `benchmark_loveda.py`.
+
+LoveDA mask pixel value `0` is a no-data/ignore region (not a semantic class) and is excluded
+from every class's binary mask by `datasets/loveda.py`; the real class ids are whatever non-zero
+values are actually present in the downloaded masks (recorded in `manifest.json`'s `class_ids`).
+
 ### 🎯 PerMIS
 
 Download the required BURST data and prepare the PerMIS dataset following [Where’s Waldo](https://github.com/dvirsamuel/PDM) by running:

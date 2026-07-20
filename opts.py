@@ -4,7 +4,7 @@ import argparse
 
 SUPPORTED_DATASETS = [
     "coco", "lvis", "pascal_part", "paco_part",
-    "isaid", "isic", "lung", "suim", "permis",
+    "isaid", "isic", "lung", "suim", "permis", "loveda",
 ]
 
 

@@ -9,11 +9,17 @@ from torchvision import transforms
 from typing import List
 
 
-def build_transform(image_size: int) -> transforms.Compose:
+def build_transform(
+    image_size: int,
+    mean: List[float] = (0.485, 0.456, 0.406),
+    std: List[float] = (0.229, 0.224, 0.225),
+) -> transforms.Compose:
     """Build the standard image transform for INSID3 inference.
 
     Args:
         image_size: target spatial resolution.
+        mean: per-channel normalization mean (defaults to ImageNet stats).
+        std: per-channel normalization std (defaults to ImageNet stats).
 
     Returns:
         A torchvision Compose transform.
@@ -21,7 +27,7 @@ def build_transform(image_size: int) -> transforms.Compose:
     return transforms.Compose([
         transforms.Resize(size=(image_size, image_size)),
         transforms.ToTensor(),
-        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+        transforms.Normalize(list(mean), list(std)),
     ])
 
 
@@ -99,10 +105,14 @@ def polygons_to_bitmask(polygons: List[np.ndarray], height: int, width: int) -> 
     return mask_util.decode(rle).astype(bool)
 
 
-def denormalize(tens: torch.Tensor) -> torch.Tensor:
-    """Undo ImageNet normalization on a (C, H, W) tensor."""
-    mean = torch.tensor([0.485, 0.456, 0.406]).reshape(3, 1, 1).to(tens.device)
-    std = torch.tensor([0.229, 0.224, 0.225]).reshape(3, 1, 1).to(tens.device)
+def denormalize(
+    tens: torch.Tensor,
+    mean: List[float] = (0.485, 0.456, 0.406),
+    std: List[float] = (0.229, 0.224, 0.225),
+) -> torch.Tensor:
+    """Undo normalization on a (C, H, W) tensor (defaults to ImageNet stats)."""
+    mean = torch.tensor(list(mean)).reshape(3, 1, 1).to(tens.device)
+    std = torch.tensor(list(std)).reshape(3, 1, 1).to(tens.device)
     return (tens * std) + mean
 
 

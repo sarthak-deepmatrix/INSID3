@@ -156,11 +156,11 @@ python inference_segmentation.py --dataset coco --exp-name insid3-coco
 
 #### Main arguments:
 
-- `--dataset`: supported [`coco`, `lvis`, `pascal_part`, `paco_part`, `isaid`, `isic`, `lung`, `suim`, `permis`]
+- `--dataset`: supported [`coco`, `lvis`, `pascal_part`, `paco_part`, `isaid`, `isic`, `lung`, `suim`, `permis`, `loveda`]
 - `--model-size`: DINOv3 backbone size (`small`, `base`, `large`, default: `large`)
-- `--shots`: number of reference images per episode (e.g., 1-shot, 5-shot, default: 1)
+- `--shots`: number of reference images per episode (e.g., 1-shot, 5-shot, default: 1). For `loveda`, `--shots 0` uses every reference image containing the class instead of capping it — for a common class this can mean 90+ stacked reference images. **This is only safe with `seed_method=cross_sim_argmax` and `candidate_method` other than `spatial_trap`.** Any run with `seed_method` in `{star, multi_anchor}` (or `candidate_method=spatial_trap`) triggers `_needs_purification()` in `models/insid3.py`, which does an O(N²) cosine-distance matrix over every masked reference patch — with 90+ full-resolution references this allocation can exceed a single GPU's total memory outright (not a leak; a single `X @ X.T` call). Use a bounded `--shots` (e.g. 5-10) whenever the run uses `star`/`multi_anchor`/`spatial_trap`.
 - `--image-size`: input image resolution (default: `1024`). Reducing it can substantially speed up inference with minimal drop in performance (e.g., `--image-size 768`)
-- `--fold`: dataset fold to evaluate (default: `0`). Used by multi-fold datasets: COCO, PACO-Part, and PASCAL-Part have 4 folds; iSAID has 3; LVIS has 10
+- `--fold`: dataset fold to evaluate (default: `0`). Used by multi-fold datasets: COCO, PACO-Part, and PASCAL-Part have 4 folds; iSAID has 3; LVIS has 10. Not used by `loveda`, which uses a fixed reference/target split instead of folds (see docs/data.md).
 
 - Other args: hyperparameters (e.g., `--target-cluster-distance-threshold`, `--merge-thresh`, `--svd-comps`) have default values as in the paper; pass them to override the defaults. See `opts.py`.
 

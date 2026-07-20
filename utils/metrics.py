@@ -14,6 +14,10 @@ NCLASS = {
     'pascal_voc': 20, 'coco': 80, 'paco_part': 448,
     'lvis': 1203, 'lung': 2, 'isaid': 15,
     'isic': 3, 'suim': 7, 'permis': 1,
+    # 'loveda' intentionally omitted: its class ids are the raw non-zero mask pixel
+    # values recorded in the prepared manifest.json (utils/loveda_dataset_prep.py,
+    # ai-dino repo) and the safe buffer size (max(class_ids) + 1) is derived from that
+    # at runtime via the fallback below, rather than assumed here.
 }
 
 
