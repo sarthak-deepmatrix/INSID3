@@ -9,15 +9,9 @@ dependencies = [
     "torch==2.7.1",
     "torchvision==0.22.1",
     "numpy",
+    "scipy",
     "Pillow",
     "einops",
-    "scikit-learn",
-    "pycocotools",
-    "tqdm",
-    "torchmetrics",
-    "termcolor",
-    "matplotlib",
-    "CRF @ git+https://github.com/netw0rkf10w/CRF.git",
 ]
 
 [tool.uv]
@@ -34,9 +28,3 @@ torchvision = [{ index = "pytorch-cu126" }]
 name = "pytorch-cu126"
 url = "https://download.pytorch.org/whl/cu126"
 explicit = true
-
-[tool.uv.extra-build-dependencies]
-crf = [
-    "setuptools",
-    "torch==2.7.1",
-]

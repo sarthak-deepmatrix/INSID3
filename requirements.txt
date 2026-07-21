@@ -4,14 +4,6 @@
 torch>=2.7
 torchvision>=0.22
 numpy>=2.0
+scipy>=1.13
 Pillow>=10.0
 einops>=0.8
-scikit-learn>=1.5
-pycocotools>=2.0
-tqdm>=4.60
-termcolor>=1.1.0
-torchmetrics>=0.11
-matplotlib
-# Optional: only needed for --backward-matcher faiss (GPU IVF-Flat ANN).
-# CUDA-12 wheel from PyPI, matching the cu126 torch build above.
-faiss-gpu-cu12

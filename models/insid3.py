@@ -114,7 +114,7 @@ class INSID3(nn.Module):
         self._amp_dtype = torch.bfloat16 if amp_dtype == "bf16" else None
         # Optional bf16 autocast for the POST-encode matmuls (candidate + finalize), the
         # two remaining GPU poles. A speed/accuracy trade-off: it perturbs the candidate
-        # threshold slightly, which the bg_beta/bg_gamma tuner absorbs. Clustering distance
+        # candidate score slightly. Clustering distance
         # is deliberately kept fp32 by callers so cluster labels don't shift discretely.
         # Mutable so the preview app can toggle it live (like bg_beta) without a rebuild.
         self._amp_downstream = bool(amp_downstream)
@@ -425,7 +425,7 @@ class INSID3(nn.Module):
         A speed/accuracy trade-off toggled via ``self._amp_downstream`` (no-op on CPU).
         Clustering distance is left fp32 by callers, so only the matching/aggregation
         matmuls run bf16; the small candidate-threshold drift is absorbed by the
-        bg_beta/bg_gamma tuner. Returns a nullcontext when disabled.
+        Returns a nullcontext when disabled.
         """
         if self._amp_downstream and str(self.device).startswith("cuda"):
             return torch.autocast("cuda", dtype=torch.bfloat16)
