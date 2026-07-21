@@ -46,7 +46,7 @@ class SeedParams:
     # Purity margin above the seed GMM's Bayes crossing. Positive is stricter
     # than the natural valley, on purpose.
     seed_gmm_offset: float = 0.15
-    # Hard floor on a seed's raw s_patch. THE most consequential veto in the
+    # Hard floor on a seed's raw semantic_score. THE most consequential veto in the
     # pipeline: no fallback past it, so a tile with no cluster this confident
     # returns empty. Check this first when a tile is unexpectedly blank.
     seed_confidence_floor: float = 0.43

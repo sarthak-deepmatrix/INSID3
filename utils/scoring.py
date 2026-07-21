@@ -101,8 +101,8 @@ def aggregate_shielded_penalty(gated: torch.Tensor, beta: float,
     over the k matches makes the penalty invariant to ``bg_top_k``.
     ``penalty_power=1.0`` reproduces the historical ``(beta / k) * sum(.)``.
 
-    Shared by the candidate scorer here and the per-cluster seed scorer in
-    :mod:`INSID3.utils.seeds` — one equation, two call sites.
+    Shared by the candidate scorer here and
+    :func:`INSID3.utils.seeds.semantic_cluster_scores` — one equation, two call sites.
     """
     return beta * gated.mean(dim=1).clamp_min(0.0).pow(penalty_power)
 

@@ -289,14 +289,14 @@ def _kmeans_1d_two_means(x: np.ndarray,
 def kmeans_1d_threshold_guarded(scores: np.ndarray, min_r2: float,
                                 absolute_bg_veto: float,
                                 absolute_fg_pass: float) -> tuple[np.ndarray, dict]:
-    """Final per-cluster cutoff on S_k (§6.6). Returns ``(keep_mask, info)``.
+    """Final per-cluster cutoff on the combined score (``S_k`` in §6.6).
 
-    Branches are checked in order; the first match wins:
+    Returns ``(keep_mask, info)``. Branches are checked in order; first match wins:
 
-    1. ``max(S_k) < absolute_bg_veto`` → ``bg_veto``: drop the entire tile.
-    2. ``min(S_k) > absolute_fg_pass`` → ``fg_pass``: keep every cluster.
+    1. ``max(scores) < absolute_bg_veto`` → ``bg_veto``: drop the entire tile.
+    2. ``min(scores) > absolute_fg_pass`` → ``fg_pass``: keep every cluster.
     3. ``K < 3`` or ``r2 < min_r2`` → ``midpoint_fallback``: keep
-       ``S_k >= (absolute_bg_veto + absolute_fg_pass) / 2``.
+       ``scores >= (absolute_bg_veto + absolute_fg_pass) / 2``.
     4. otherwise → ``kmeans_split``: keep the higher-mean cluster's members.
 
     ``r2 = 1 - SS_within / (SS_total + 1e-6)`` measures whether the 2-means

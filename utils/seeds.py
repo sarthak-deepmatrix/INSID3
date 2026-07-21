@@ -6,22 +6,27 @@ to its less-confident neighbours.
 
 The stage runs in four parts:
 
-1. **Per-cluster score** ``s_patch_k`` — structurally the same asymmetric
-   equation as the candidate scorer, applied to cluster prototypes instead of
-   raw patches. One equation, two call sites, which is why ``hybrid_alpha`` /
-   ``shield_lambda`` / ``penalty_power`` each affect both stages.
-2. **Seed set** — a 1-D GMM fit fresh per tile, plus a purity margin, then a
-   hard confidence floor.
-3. **Intra-similarity** ``s_intra_k`` — max cosine to any seed, computed in the
-   ORIGINAL (non-debiased) feature space.
-4. **Fusion, area weight, and the final guarded 2-means cutoff.**
+1. **semantic_score** — how much a cluster resembles the *reference class*.
+   Structurally the same asymmetric equation as the candidate scorer, applied to
+   cluster prototypes instead of raw patches. One equation, two call sites, which
+   is why ``hybrid_alpha`` / ``shield_lambda`` / ``penalty_power`` affect both.
+2. **Seed set** — a 1-D GMM fit fresh per tile on ``semantic_score``, plus a
+   purity margin, then a hard confidence floor.
+3. **structural_score** — how much a cluster resembles *this tile's seeds*: max
+   cosine to any seed, computed in the ORIGINAL (non-debiased) feature space.
+4. **combined_score**, the area weight, and the final guarded 2-means cutoff.
 
-Fusion is multiplicative: ``S_k = SiLU(s_patch_k) * s_intra_k``. SiLU gates
-``s_patch`` smoothly (a negative semantic match is heavily damped rather than
-exactly zeroed, so it cannot flip the sign of a positive structural one), and
-the product then acts as an AND-gate — a cluster with a strong semantic match
-but weak structural similarity to the seeds, or vice versa, gets crushed toward
-zero even though one signal was strong.
+Fusion is multiplicative: ``combined_score = SiLU(semantic_score) *
+structural_score``. SiLU gates the semantic term smoothly (a negative semantic
+match is heavily damped rather than exactly zeroed, so it cannot flip the sign of
+a positive structural one), and the product then acts as an AND-gate — a cluster
+with a strong semantic match but weak structural similarity to the seeds, or vice
+versa, gets crushed toward zero even though one signal was strong.
+
+Naming: docs/APPROACH.md writes these as ``s_patch_k``, ``s_intra_k`` and
+``S_k``. Those symbols are kept in the equations below so the derivation stays
+followable, but the code uses the descriptive names — ``s_patch`` in particular
+was actively misleading, since it scores a *cluster*, not a patch.
 """
 from __future__ import annotations
 
@@ -38,34 +43,35 @@ from .scoring import (
 )
 
 
-def _gmm_seed_indices(s_patch: torch.Tensor, gmm_offset: float) -> torch.Tensor:
+def _gmm_seed_indices(semantic_score: torch.Tensor, gmm_offset: float) -> torch.Tensor:
     """Candidate seed set: clusters clearing a per-tile GMM Bayes crossing plus a
     purity margin. Falls back to the single argmax cluster when the fit cannot
     run (too few matched clusters) or finds no prominent foreground mode.
 
     The margin is deliberately stricter than the natural valley: seeds only need
-    to be *pure*, not complete, because the ``s_intra`` stage pulls in the fringe.
+    to be *pure*, not complete, because the structural stage pulls in the fringe.
     """
-    s_np = s_patch.detach().to(torch.float64).cpu().numpy()
-    thr, _ = gmm_bayes_threshold_calibrated(s_np, offset=gmm_offset)
+    scores_np = semantic_score.detach().to(torch.float64).cpu().numpy()
+    thr, _ = gmm_bayes_threshold_calibrated(scores_np, offset=gmm_offset)
     if np.isfinite(thr):
-        seed_local = torch.nonzero(s_patch >= thr, as_tuple=False).squeeze(1)
+        seed_local = torch.nonzero(semantic_score >= thr, as_tuple=False).squeeze(1)
         if seed_local.numel() > 0:
             return seed_local
-    return torch.argmax(s_patch).reshape(1)
+    return torch.argmax(semantic_score).reshape(1)
 
 
-def asymmetric_cluster_scores(protos_matched: torch.Tensor,
+def semantic_cluster_scores(protos_matched: torch.Tensor,
                               valid_centroids: torch.Tensor | None,
                               global_mean: torch.Tensor | None,
                               bg_bank: torch.Tensor | None,
                               *, bg_beta: float, bg_top_k: int, shield_lambda: float,
                               penalty_power: float, hybrid_alpha: float) -> torch.Tensor:
-    """Per-cluster ``s_patch_k`` — the §4 equation applied to cluster prototypes::
+    """Per-cluster resemblance to the reference class (``s_patch_k`` in §6.1) —
+    the §4 candidate equation applied to cluster prototypes::
 
-        s_patch[k] = max_c cos(p_k, mu_c)                                  # multi-modal positive
-                   - beta * ( mean_topk ReLU( cos(p_k, m_i)
-                              - lambda * cos(mu_global, m_i) ) )^rho       # shielded penalty
+        semantic_score[k] = max_c cos(p_k, mu_c)                       # multi-modal positive
+                          - beta * ( mean_topk ReLU( cos(p_k, m_i)
+                             - lambda * cos(mu_global, m_i) ) )^rho    # shielded penalty
 
     Note the asymmetry, which is the design: **many anchors to match against,
     one anchor to shield with.** A distractor can resemble a single foreground
@@ -107,8 +113,8 @@ def aggregate(candidate_mask: torch.Tensor, cluster_labels: torch.Tensor,
 
     Matched clusters are those containing at least one candidate patch. Seeds are
     the confident subset of those; every matched cluster is then kept or dropped
-    by the guarded 2-means split on ``S_k``, with seeds unioned back in
-    unconditionally — a seed that fails its own post-area-weight ``S_k`` still
+    by the guarded 2-means split on ``combined_score``, with seeds unioned back in
+    unconditionally — a seed that fails its own post-area-weight score still
     survives.
 
     ``params`` supplies the tunables (see :class:`INSID3.models.insid3.SeedParams`).
@@ -120,7 +126,7 @@ def aggregate(candidate_mask: torch.Tensor, cluster_labels: torch.Tensor,
 
     matched_ids = cluster_labels[matched_mask].unique()
     protos_matched = cluster_protos[matched_ids]                # (M, C) debiased, L2-normed
-    s_patch = asymmetric_cluster_scores(
+    semantic_score = semantic_cluster_scores(
         protos_matched, valid_centroids, global_mean, seed_bg_bank,
         bg_beta=params.bg_beta, bg_top_k=params.bg_top_k,
         shield_lambda=params.shield_lambda, penalty_power=params.penalty_power,
@@ -131,21 +137,21 @@ def aggregate(candidate_mask: torch.Tensor, cluster_labels: torch.Tensor,
     # whose best cluster cannot clear the floor returns EMPTY, even though §4
     # found candidate patches and the GMM's argmax fallback nominated one. When a
     # tile is unexpectedly blank, check this first.
-    seed_local = _gmm_seed_indices(s_patch, params.seed_gmm_offset)
-    seed_local = seed_local[s_patch[seed_local] >= params.seed_confidence_floor]
+    seed_local = _gmm_seed_indices(semantic_score, params.seed_gmm_offset)
+    seed_local = seed_local[semantic_score[seed_local] >= params.seed_confidence_floor]
     if seed_local.numel() == 0:
         return torch.zeros(h, w, dtype=torch.bool, device=device), None
 
-    # Intra-similarity in the ORIGINAL, non-debiased space: debiasing strips the
-    # positional component that carries *structural* similarity, which is
-    # precisely what this term wants to measure. Max-pooling over seeds means a
-    # cluster survives by matching any ONE mode.
+    # Structural resemblance to the seeds, in the ORIGINAL non-debiased space:
+    # debiasing strips the positional component that carries *structural*
+    # similarity, which is precisely what this term wants to measure. Max-pooling
+    # over seeds means a cluster survives by matching any ONE mode.
     feat_tgt_flat = feat_tgt[0].reshape(feat_tgt.shape[1], -1).permute(1, 0)
     orig_protos = compute_cluster_prototypes(feat_tgt_flat, cluster_labels.view(-1), K)
     seed_protos = orig_protos[matched_ids[seed_local]]
-    s_intra = (orig_protos[matched_ids] @ seed_protos.T).max(dim=1).values
+    structural_score = (orig_protos[matched_ids] @ seed_protos.T).max(dim=1).values
 
-    S_k = F.silu(s_patch) * s_intra
+    combined_score = F.silu(semantic_score) * structural_score
 
     # Area weight: the candidate-covered fraction of each matched cluster,
     # softened by an exponent. Without it a small candidate-aligned sub-region can
@@ -160,21 +166,24 @@ def aggregate(candidate_mask: torch.Tensor, cluster_labels: torch.Tensor,
     cand_by_id = torch.zeros(K, device=device)
     cand_by_id[cand_ids] = cand_counts.float()
     area_weight = (cand_by_id[matched_ids] / total_by_id[matched_ids]).clamp(0.0, 1.0)
-    S_k = S_k * area_weight.clamp_min(1e-6).pow(params.area_weight_delta)
+    combined_score = combined_score * area_weight.clamp_min(1e-6).pow(params.area_weight_delta)
 
     keep_np, kmeans_info = kmeans_1d_threshold_guarded(
-        S_k.detach().to(torch.float64).cpu().numpy(),
+        combined_score.detach().to(torch.float64).cpu().numpy(),
         min_r2=params.kmeans_min_r2,
         absolute_bg_veto=params.kmeans_absolute_bg_veto,
         absolute_fg_pass=params.kmeans_absolute_fg_pass)
     keep_local = torch.from_numpy(keep_np).to(device=device)
     keep_local[seed_local] = True  # seeds always kept
 
+    # Keys follow the code's names, not APPROACH.md's symbols (semantic_score =
+    # s_patch_k, structural_score = s_intra_k, combined_score = the area-weighted
+    # S_k the threshold actually split on).
     diagnostics = {
         "matched_ids": matched_ids.detach(),
-        "s_patch": s_patch.detach(),
-        "s_intra": s_intra.detach(),
-        "S_k": S_k.detach(),
+        "semantic_score": semantic_score.detach(),
+        "structural_score": structural_score.detach(),
+        "combined_score": combined_score.detach(),
         "seed_local": seed_local.detach(),
         "kmeans_info": kmeans_info,
     }
