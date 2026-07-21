@@ -79,6 +79,7 @@ class INSID3(nn.Module):
         purify_distance_threshold: float = 0.3,
         penalty_power: float = 1.0,
         hybrid_alpha: float = 0.0,
+        hybrid_cluster_tbs_smooth: bool = True,
         amp_dtype: str = "none",
         backward_matcher: str = "exact",
         cluster_workers: int = 0,
@@ -172,6 +173,11 @@ class INSID3(nn.Module):
         # utils.patch_scoring_strategies.blended_positive_part). 0.0 = off (unchanged
         # multi-modal-only positive_part).
         self.hybrid_alpha = hybrid_alpha
+        # hybrid_cluster_tbs only: pre-GMM 3x3 median smoothing of the per-patch score
+        # grid before analyze_scores() fits/thresholds it (see gmm_threshold.
+        # ANALYZE_SCORES_SMOOTH). True = default (matches the external hybrid_cluster_tbs
+        # reference pipeline); False skips the filter and fits/selects on raw scores.
+        self.hybrid_cluster_tbs_smooth = hybrid_cluster_tbs_smooth
         self.bg_beta = bg_beta
         self.bg_gamma = bg_gamma
         self.bg_top_k = bg_top_k

@@ -505,8 +505,12 @@ class HybridClusterTBSStrategy(CandidateStrategy):
         # ANALYZE_SCORES_SMOOTH): within-mode noise is averaged away, at the
         # cost of pulling patches near a real score boundary toward whichever
         # side is locally more common; the min_score floor + GMM assignment
-        # are what gate the final selection.
-        analysis = analyze_scores(s, spatial_shape=(h, w))
+        # are what gate the final selection. model.hybrid_cluster_tbs_smooth lets a
+        # config opt out and fit/select on the raw (unsmoothed) score grid instead.
+        analysis = analyze_scores(
+            s, spatial_shape=(h, w),
+            smooth=getattr(model, "hybrid_cluster_tbs_smooth", True),
+        )
         selected = (analysis["selected"] if analysis is not None
                     else np.zeros(h * w, dtype=bool))
         candidate_mask = torch.as_tensor(
