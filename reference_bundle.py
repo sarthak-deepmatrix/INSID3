@@ -3,10 +3,10 @@
 A *reference bundle* is a self-describing, relocatable snapshot of the encoded
 reference side of an INSID3 episode — the same payload ``encode_reference_core``
 produces (``feat_refs_deb`` / ``ref_masks`` / ``ref_prototype``), wrapped with the
-encode ``fingerprint`` that produced it and a ``provenance`` trail. Unlike the
-internal ``ref_ctx.pt`` under ``<cache_dir>/features/…`` (keyed by an opaque hash,
-with no self-description), a bundle can be copied between machines/runs and is
-validated against the encoder before use.
+encode ``fingerprint`` that produced it and a ``provenance`` trail. A bundle can be
+copied between machines and runs, and is always validated against the encoder
+before use: the fingerprint is mandatory, so an unverifiable bundle is rejected at
+load rather than silently trusted.
 
 Two operations matter:
 
@@ -21,13 +21,11 @@ CLI (run from the INSID3/ directory, like the other scripts)::
 
     python reference_bundle.py merge a.pt b.pt -o merged.pt
     python reference_bundle.py export --ref img1.png mask1.png --ref img2.png mask2.png -o out.pt
-    python reference_bundle.py wrap features/.../ref_ctx.pt -o portable.pt
     python reference_bundle.py info merged.pt
 """
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,19 +38,20 @@ BUNDLE_KIND = "insid3_reference_bundle"
 BUNDLE_VERSION = 1
 # Keys mirror ai-dino's utils/cache.encode_fingerprint so the two keying schemes agree.
 FINGERPRINT_KEYS = ("model_size", "image_size", "amp_dtype", "svd_comps")
-_CTX_TENSOR_KEYS = ("feat_refs_deb", "ref_masks", "ref_prototype")
 
 
 @dataclass
 class Bundle:
     """An in-memory reference bundle.
 
-    ``ctx`` is the exact dict ``_segment_with_context`` consumes. ``fingerprint`` is
-    the encode fingerprint (``None`` for a legacy bare ``ref_ctx.pt``). ``provenance``
-    records where the references came from, concatenated across merges.
+    ``ctx`` is the encoded reference core. ``fingerprint`` records the encode
+    parameters and is always present — a bundle without one cannot be verified
+    against the model that consumes it, so it is rejected at load rather than
+    passed through unchecked. ``provenance`` records where the references came
+    from, concatenated across merges.
     """
     ctx: dict
-    fingerprint: dict | None = None
+    fingerprint: dict
     provenance: list = field(default_factory=list)
     version: int = BUNDLE_VERSION
 
@@ -70,13 +69,15 @@ def _to_cpu(obj):
     return obj
 
 
-def save_bundle(path, ctx: dict, fingerprint: dict | None = None,
+def save_bundle(path, ctx: dict, fingerprint: dict,
                 provenance: list | None = None) -> None:
     """Write a portable reference bundle to ``path``."""
+    if not fingerprint:
+        raise ValueError("a reference bundle requires an encode fingerprint")
     payload = {
         "kind": BUNDLE_KIND,
         "version": BUNDLE_VERSION,
-        "fingerprint": dict(fingerprint) if fingerprint else None,
+        "fingerprint": dict(fingerprint),
         "provenance": list(provenance or []),
         "ctx": _to_cpu(ctx),
     }
@@ -87,41 +88,28 @@ def save_bundle(path, ctx: dict, fingerprint: dict | None = None,
 
 
 def load_bundle(path, map_location="cpu") -> Bundle:
-    """Load a bundle, accepting both the wrapped format and a legacy bare ``ref_ctx.pt``."""
+    """Load a wrapped reference bundle. Anything else is rejected."""
     obj = torch.load(path, map_location=map_location, weights_only=False)
-    if isinstance(obj, dict) and obj.get("kind") == BUNDLE_KIND:
-        return Bundle(
-            ctx=obj["ctx"],
-            fingerprint=obj.get("fingerprint"),
-            provenance=obj.get("provenance", []),
-            version=int(obj.get("version", 0)),
-        )
-    # Legacy bare context (the internal ref_ctx.pt): no header, treat fingerprint as unknown.
-    if isinstance(obj, dict) and all(k in obj for k in _CTX_TENSOR_KEYS):
-        n = int(obj.get("S", obj["feat_refs_deb"].shape[0]))
-        return Bundle(
-            ctx=obj,
-            fingerprint=None,
-            provenance=[{"source": str(path), "n_refs": n, "ref_key": None}],
-        )
-    raise ValueError(f"{path} is not an INSID3 reference bundle or ref_ctx.pt")
-
-
-def unwrap_ctx(obj) -> dict:
-    """Return the bare ctx dict from an already-loaded bundle-or-legacy object.
-
-    Used by callers (e.g. CachedSegmenter) that ``torch.load`` the file themselves.
-    """
-    if isinstance(obj, dict) and obj.get("kind") == BUNDLE_KIND:
-        return obj["ctx"]
-    return obj
+    if not (isinstance(obj, dict) and obj.get("kind") == BUNDLE_KIND):
+        raise ValueError(f"{path} is not an INSID3 reference bundle")
+    fingerprint = obj.get("fingerprint")
+    if not fingerprint:
+        raise ValueError(
+            f"{path} carries no encode fingerprint, so it cannot be checked against the "
+            "model that would consume it. Re-encode it with process_input.py.")
+    return Bundle(
+        ctx=obj["ctx"],
+        fingerprint=fingerprint,
+        provenance=obj.get("provenance", []),
+        version=int(obj.get("version", 0)),
+    )
 
 
 # ──────── compatibility ────────
 
 def _check_mergeable(bundles: list[Bundle]) -> None:
     """Reject merges across incompatible encoders or feature geometries."""
-    fps = [b.fingerprint for b in bundles if b.fingerprint is not None]
+    fps = [b.fingerprint for b in bundles]
     for fp in fps[1:]:
         if fp != fps[0]:
             raise ValueError(
@@ -141,14 +129,11 @@ def _check_mergeable(bundles: list[Bundle]) -> None:
 def assert_compatible_with_model(bundle: Bundle, model) -> None:
     """Raise if a bundle's encode params can't match the model that will consume it.
 
-    Only the load-breaking dims are checked (``image_size`` shapes the masks/positional
-    basis, ``svd_comps`` shapes the debiasing basis); a legacy bundle with no
-    fingerprint is allowed through with a warning.
+    Only the load-breaking dims are checked: ``image_size`` shapes the masks and the
+    positional basis, ``svd_comps`` shapes the debiasing basis. ``load_bundle``
+    guarantees a fingerprint is present, so this check is unconditional.
     """
     fp = bundle.fingerprint
-    if fp is None:
-        logger.warning("Reference bundle has no fingerprint — cannot verify encoder match.")
-        return
     mismatches = []
     if int(fp.get("image_size", -1)) != int(model.image_size):
         mismatches.append(f"image_size {fp.get('image_size')} != model {model.image_size}")
@@ -178,7 +163,7 @@ def merge_bundles(in_paths: list, out_path) -> dict:
     ctx = {"S": int(S), "C": int(C), "h": int(h), "w": int(w),
            "feat_refs_deb": feat, "ref_masks": masks, "ref_prototype": proto}
 
-    fingerprint = next((b.fingerprint for b in bundles if b.fingerprint), None)
+    fingerprint = bundles[0].fingerprint  # _check_mergeable proved these all agree
     provenance = [entry for b in bundles for entry in (b.provenance or [])]
     save_bundle(out_path, ctx, fingerprint, provenance)
     return ctx
@@ -226,13 +211,6 @@ def build_bundle_from_refs(ref_pairs: list, args, out_path) -> dict:
     ]
     save_bundle(out_path, ctx, fingerprint_from_args(args), provenance)
     return ctx
-
-
-def wrap_cached(ref_ctx_path, out_path, fingerprint: dict | None = None) -> dict:
-    """Promote an internal ``ref_ctx.pt`` into a portable bundle without re-encoding."""
-    b = load_bundle(ref_ctx_path)
-    save_bundle(out_path, b.ctx, fingerprint or b.fingerprint, b.provenance)
-    return b.ctx
 
 
 # ──────── CLI ────────
@@ -287,11 +265,6 @@ def main(argv=None) -> None:
     p_export.add_argument("--amp-dtype", default="none", choices=["none", "bf16"])
     p_export.add_argument("--device", default="cuda")
 
-    p_wrap = sub.add_parser("wrap", help="Promote an internal ref_ctx.pt to a portable bundle.")
-    p_wrap.add_argument("ref_ctx", help="Path to an existing ref_ctx.pt.")
-    p_wrap.add_argument("-o", "--out", required=True, help="Output bundle path.")
-    p_wrap.add_argument("--fingerprint", help="JSON encode-fingerprint to attach (optional).")
-
     p_info = sub.add_parser("info", help="Print a bundle's header, shapes, and provenance.")
     p_info.add_argument("bundle", help="Bundle path.")
 
@@ -301,9 +274,6 @@ def main(argv=None) -> None:
         merge_bundles(args.inputs, args.out)
     elif args.command == "export":
         build_bundle_from_refs([tuple(r) for r in args.ref], _export_namespace(args), args.out)
-    elif args.command == "wrap":
-        fp = json.loads(args.fingerprint) if args.fingerprint else None
-        wrap_cached(args.ref_ctx, args.out, fp)
     elif args.command == "info":
         _print_info(args.bundle)
 
