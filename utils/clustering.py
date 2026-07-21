@@ -41,7 +41,7 @@ def cosine_distance_cpu(X: torch.Tensor) -> "tuple[np.ndarray | None, int]":
     return cond.cpu().numpy(), n
 
 
-def linkage_labels(cond: "np.ndarray | None", n: int, tau: float) -> np.ndarray:
+def linkage_labels(cond: "np.ndarray | None", n: int, distance_threshold: float) -> np.ndarray:
     """Average-linkage partition from a host *condensed* distance array (pure CPU, GIL-released).
 
     ``linkage``/``fcluster`` are C routines that release the GIL, so calling this from a
@@ -49,11 +49,14 @@ def linkage_labels(cond: "np.ndarray | None", n: int, tau: float) -> np.ndarray:
     win that hides the per-tile clustering stall behind the GPU. ``cond`` already arrives
     condensed from :func:`cosine_distance_cpu` (built on-device), so there is no host-side
     ``squareform``. Returns 0-based contiguous labels (callers use ``labels.max()+1`` as K).
+
+    ``distance_threshold`` is a **cosine distance** in [0, 2] — clusters merge while they
+    are closer than this. It is used as-is; nothing in this module inverts it.
     """
     if cond is None:
         return np.zeros(n, dtype=np.int64)
-    Z = linkage(cond, method='average')                                # nn-chain, O(N^2)
-    return fcluster(Z, t=float(1.0 - tau), criterion='distance') - 1   # 1..K -> 0..K-1
+    Z = linkage(cond, method='average')                                     # nn-chain, O(N^2)
+    return fcluster(Z, t=float(distance_threshold), criterion='distance') - 1  # 1..K -> 0..K-1
 
 
 # ── Clustering process pool ───────────────────────────────────────────────────
@@ -70,19 +73,23 @@ _LINKAGE_POOL_DISABLED = False  # set once if the pool can't be built (e.g. daem
 def _get_linkage_pool(workers: int):
     """Return the shared ProcessPoolExecutor, or None to signal a serial fallback.
 
-    None is returned when workers<=1, when we're inside a daemonic process (multiprocessing
-    Pool workers — e.g. parallel_infer's GPU workers — are not allowed to spawn children),
-    or if pool construction ever fails. In all those cases the caller clusters serially.
+    None is returned when workers<=1, when we're inside a daemonic process (its workers are
+    not allowed to spawn children), or if pool construction fails for an environmental
+    reason. In all those cases the caller clusters serially — same labels, just slower.
+
+    Note the failure mode this guards: losing the pool is a *performance* regression, not a
+    correctness one, so it must not abort inference. But it also must not pass silently,
+    hence the warnings — a run quietly clustering serially looks like a mysterious slowdown.
     """
     global _LINKAGE_POOL, _LINKAGE_POOL_WORKERS, _LINKAGE_POOL_DISABLED
     if workers <= 1 or _LINKAGE_POOL_DISABLED:
         return None
     if multiprocessing.current_process().daemon:
-        # Daemonic (e.g. a parallel_infer worker): can't have children. Use that path's
-        # own --procs parallelism instead and cluster serially here. Warn once.
+        # Daemonic process: not allowed to have children, so cluster serially here and
+        # rely on whatever parallelism the enclosing pool already provides. Warned once.
         _LINKAGE_POOL_DISABLED = True
-        logger.info("Clustering pool disabled in daemonic process; clustering serially "
-                    "(use parallel_infer --procs for parallelism here).")
+        logger.warning("Clustering pool unavailable inside a daemonic process; clustering "
+                       "serially (slower, identical results).")
         return None
     if _LINKAGE_POOL is not None and _LINKAGE_POOL_WORKERS == workers:
         return _LINKAGE_POOL
@@ -94,9 +101,15 @@ def _get_linkage_pool(workers: int):
         _LINKAGE_POOL_WORKERS = workers
         atexit.register(_shutdown_linkage_pool)
         return _LINKAGE_POOL
-    except Exception as e:  # noqa: BLE001 — any failure → serial, never crash inference
+    except (OSError, ValueError, ImportError, RuntimeError) as e:
+        # Environmental failures only (no fds/PIDs, unsupported start method, a child that
+        # can't import the worker). A broader `except Exception` here would swallow real
+        # bugs in this function and report them as "no pool", so they stay uncaught.
         _LINKAGE_POOL_DISABLED = True
-        logger.warning("Could not start clustering pool (%s); clustering serially.", e)
+        logger.warning(
+            "Could not start the %d-worker clustering pool (%s: %s); clustering serially "
+            "for the rest of this process. Results are unchanged; throughput is not.",
+            workers, type(e).__name__, e)
         return None
 
 
@@ -127,7 +140,7 @@ class LinkageHandle:
         return self._out
 
 
-def submit_linkage(dists: list, tau: float, workers: int) -> LinkageHandle:
+def submit_linkage(dists: list, distance_threshold: float, workers: int) -> LinkageHandle:
     """Dispatch per-tile linkage to the pool and return a :class:`LinkageHandle` at once.
 
     Each ``dists`` entry is already condensed on-device by :func:`cosine_distance_cpu`, so
@@ -139,36 +152,18 @@ def submit_linkage(dists: list, tau: float, workers: int) -> LinkageHandle:
     out: list = [None] * len(dists)
     if pool is None:
         for i, (cond, n) in enumerate(dists):
-            out[i] = linkage_labels(cond, n, tau)
+            out[i] = linkage_labels(cond, n, distance_threshold)
         return LinkageHandle(out, [])
     pending = []
     for i, (cond, n) in enumerate(dists):
         if cond is None:
             out[i] = np.zeros(n, dtype=np.int64)
         else:
-            pending.append((i, pool.submit(linkage_from_condensed, (cond, tau))))
+            pending.append((i, pool.submit(linkage_from_condensed, (cond, distance_threshold))))
     return LinkageHandle(out, pending)
 
 
-def parallel_linkage_labels(dists: list, tau: float, workers: int) -> list:
-    """Blocking average-linkage labels for many tiles (the Tier 1 batch path).
-
-    Equivalent to ``submit_linkage(...).result()``; kept as the simple entry point for the
-    non-pipelined batched path. See :func:`submit_linkage` for the overlapping variant.
-
-    Args:
-        dists: list of ``(cond, n)`` from :func:`cosine_distance_cpu` — ``cond`` the host
-            condensed distance array (or None when n<=1).
-        tau: similarity threshold.
-        workers: pool size; <=1 (or a daemonic/unavailable pool) clusters serially.
-
-    Returns:
-        list of 0-based label arrays, aligned with ``dists``.
-    """
-    return submit_linkage(dists, tau, workers).result()
-
-
-def agglomerative_clustering(X: torch.Tensor, tau: float) -> torch.Tensor:
+def agglomerative_clustering(X: torch.Tensor, distance_threshold: float) -> torch.Tensor:
     """Partition patches into clusters using cosine-distance agglomerative clustering.
 
     Average-linkage on cosine distance — the same partition the sklearn
@@ -184,13 +179,15 @@ def agglomerative_clustering(X: torch.Tensor, tau: float) -> torch.Tensor:
 
     Args:
         X: (N, C) L2-normalized patch features.
-        tau: similarity threshold (clusters are split below 1 - tau distance).
+        distance_threshold: cosine-distance cutoff; patches merge while closer than this.
+            Used as-is — every ``*_distance_threshold`` in this codebase means the same
+            thing and none of them are inverted on the way in.
 
     Returns:
         (N,) integer cluster labels.
     """
     D, n = cosine_distance_cpu(X)
-    labels = linkage_labels(D, n, tau)
+    labels = linkage_labels(D, n, distance_threshold)
     return torch.from_numpy(labels).long().to(X.device)
 
 
@@ -277,7 +274,7 @@ def compute_purified_reference(
         ref_masks: (S, 1, H, W) binary masks at image resolution.
         purify_min_population: minimum cluster population weight to survive (e.g. 0.05).
         purify_distance_threshold: cosine-distance cutoff for the in-mask
-            agglomerative clustering (passed as ``tau = 1 - threshold``).
+            agglomerative clustering. A cosine distance, used as-is.
 
     Returns:
         dict with ``valid_centroids`` (M, C), ``global_mean`` (C,),
@@ -311,7 +308,7 @@ def compute_purified_reference(
     if n_r == 1:
         labels = torch.zeros(1, dtype=torch.long, device=device)
     else:
-        labels = agglomerative_clustering(R, tau=1.0 - purify_distance_threshold)
+        labels = agglomerative_clustering(R, purify_distance_threshold)
     K = int(labels.max().item()) + 1
 
     # Population weight per cluster; keep clusters with w_n >= purify_min_population.

@@ -140,11 +140,13 @@ class INSID3(nn.Module):
         # [purification] min in-mask cluster population weight to survive, and the
         # cosine-distance cutoff for that clustering (Phase 1, §3).
         #
-        # NOTE the convention mismatch, preserved from the original: this value is
-        # INVERTED at the call site (compute_purified_reference passes
-        # tau = 1.0 - purify_distance_threshold), whereas
-        # target_cluster_distance_threshold is passed raw. Check the call site
-        # before tuning either.
+        # Every *_distance_threshold in this codebase is a cosine distance in [0, 2]
+        # and reaches scipy's fcluster uninverted. That was not always true: the
+        # clustering helpers used to take a *similarity* `tau` and invert it
+        # internally, so purification pre-inverted its value to compensate while the
+        # target threshold did not -- two similarly-named knobs, two conventions,
+        # indistinguishable at the default 0.5 because it is the fixed point of
+        # x -> 1-x. The inversion is gone; do not reintroduce it.
         self.purify_min_population = purify_min_population
         self.purify_distance_threshold = purify_distance_threshold
 
