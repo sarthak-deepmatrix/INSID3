@@ -1,7 +1,7 @@
 """Portable INSID3 reference bundles: export / merge / inspect.
 
 A *reference bundle* is a self-describing, relocatable snapshot of the encoded
-reference side of an INSID3 episode — the same payload ``_build_reference_context``
+reference side of an INSID3 episode — the same payload ``encode_reference_core``
 produces (``feat_refs_deb`` / ``ref_masks`` / ``ref_prototype``), wrapped with the
 encode ``fingerprint`` that produced it and a ``provenance`` trail. Unlike the
 internal ``ref_ctx.pt`` under ``<cache_dir>/features/…`` (keyed by an opaque hash,
@@ -13,9 +13,9 @@ Two operations matter:
 * **export** — encode a set of (image, mask) reference pairs once and save a bundle.
 * **merge** — concatenate the *full per-patch* features of several bundles along the
   reference axis and recompute the prototype. This is exact: the merged bundle is
-  identical to having passed all references in one ``segment()`` call, and keeps both
-  the ``vote`` and ``contrastive`` candidate methods correct (both read
-  ``feat_refs_deb``, not just the prototype). Merge needs no GPU/encoder.
+  identical to having passed all references in one ``segment()`` call, because the
+  scoring path reads the full ``feat_refs_deb``, not just the prototype. Merge needs
+  no GPU/encoder.
 
 CLI (run from the INSID3/ directory, like the other scripts)::
 
@@ -170,8 +170,8 @@ def merge_bundles(in_paths: list, out_path) -> dict:
     feat = torch.cat([b.ctx["feat_refs_deb"] for b in bundles], dim=0)   # (ΣS, C, h, w)
     masks = torch.cat([b.ctx["ref_masks"] for b in bundles], dim=0)      # (ΣS, 1, H, W)
 
-    # Single source of truth — identical math to predict_mask / _build_reference_context.
-    from utils.clustering import compute_ref_prototype
+    # Single source of truth — identical math to the model's reference encode path.
+    from .utils.clustering import compute_ref_prototype
     proto = compute_ref_prototype(feat, masks)
 
     S, C, h, w = feat.shape
@@ -197,15 +197,28 @@ def fingerprint_from_args(args) -> dict:
 
 
 def build_bundle_from_refs(ref_pairs: list, args, out_path) -> dict:
-    """Encode (image, mask) reference pairs once and save a portable bundle."""
-    from models import build_insid3_from_args
+    """Encode (image, mask) reference pairs once and save a portable bundle.
 
-    model = build_insid3_from_args(args)
+    Only the encode-fingerprint parameters (model_size / image_size / svd_comps /
+    amp_dtype) affect what is saved — a bundle holds the encoded reference core,
+    not anything derived from the scoring knobs. See
+    ``INSID3.models.insid3.INSID3.derive_reference_context``.
+    """
+    from .models import build_insid3
+
+    model = build_insid3(
+        model_size=args.model_size,
+        image_size=int(args.image_size),
+        svd_components=int(args.svd_comps),
+        amp_dtype=getattr(args, "amp_dtype", "none"),
+        device=args.device,
+        normalization=getattr(args, "normalization", "sat"),
+    )
     model.to(args.device).eval()
     model.reset_state()
     for img_path, mask_path in ref_pairs:
         model.set_reference(img_path, mask_path)
-    ctx = model._build_reference_context(model._ref_images, model._ref_masks)
+    ctx = model.encode_reference_core()
 
     provenance = [
         {"source": f"{img}|{mask}", "n_refs": 1, "ref_key": None}
@@ -225,19 +238,14 @@ def wrap_cached(ref_ctx_path, out_path, fingerprint: dict | None = None) -> dict
 # ──────── CLI ────────
 
 def _export_namespace(a: argparse.Namespace) -> argparse.Namespace:
-    """A full args Namespace for build_insid3_from_args. Only the fingerprint params
-    (model_size/image_size/svd_comps/amp_dtype) affect the reference context; the rest
-    are inert defaults because export computes only the encoded reference side."""
+    """The subset of args ``build_bundle_from_refs`` reads — the encode-fingerprint
+    parameters. Nothing about the scoring path affects an exported bundle."""
     return argparse.Namespace(
         model_size=a.model_size,
         image_size=a.image_size,
         svd_comps=a.svd_comps,
         amp_dtype=a.amp_dtype,
         device=a.device,
-        candidate_method="vote",
-        target_cluster_distance_threshold=0.6, merge_thresh=0.2,
-        bg_beta=0.30, bg_gamma=0.45, bg_top_k=10,
-        crf_mask_refinement=False,
     )
 
 

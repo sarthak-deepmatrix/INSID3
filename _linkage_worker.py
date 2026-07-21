@@ -1,11 +1,8 @@
 """Dependency-light worker for the clustering process pool.
 
-A bare top-level module (not under the ``utils`` package) on purpose: spawned pool
-children don't replay the runtime ``utils.__path__`` merge that segment_pipeline does, so
-``utils._linkage_worker`` would be unimportable in a child. ``INSID3/`` *is* on the
-propagated sys.path, so a bare ``_linkage_worker`` resolves — matching INSID3's vendored
-bare-import convention. Importing this re-imports ONLY numpy + scipy (no torch / encoder
-stack), keeping per-worker spawn cheap. Average-linkage on cosine distance is pure CPU;
+Kept at the package top level, outside ``utils``, so a spawned pool child imports
+``INSID3._linkage_worker`` and re-imports ONLY numpy + scipy — no torch, no encoder
+stack — keeping per-worker spawn cheap. Average-linkage on cosine distance is pure CPU;
 this is the function the pool fans out across cores.
 """
 import numpy as np

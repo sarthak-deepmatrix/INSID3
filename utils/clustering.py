@@ -10,8 +10,8 @@ import torch
 import torch.nn.functional as F
 from scipy.cluster.hierarchy import fcluster, linkage
 
-from _linkage_worker import linkage_from_condensed  # bare top-level: spawn-child importable
-from utils.data import downsample_mask
+from .._linkage_worker import linkage_from_condensed
+from .data import downsample_mask
 
 logger = logging.getLogger("insid3.clustering")
 

@@ -1,0 +1,187 @@
+"""Seed selection and cluster aggregation (docs/APPROACH.md §6).
+
+Candidates are found per *patch* (§4), but everything from here scores per
+*cluster* — the clustering is what carries a confident patch's decision across
+to its less-confident neighbours.
+
+The stage runs in four parts:
+
+1. **Per-cluster score** ``s_patch_k`` — structurally the same asymmetric
+   equation as the candidate scorer, applied to cluster prototypes instead of
+   raw patches. One equation, two call sites, which is why ``hybrid_alpha`` /
+   ``shield_lambda`` / ``penalty_power`` each affect both stages.
+2. **Seed set** — a 1-D GMM fit fresh per tile, plus a purity margin, then a
+   hard confidence floor.
+3. **Intra-similarity** ``s_intra_k`` — max cosine to any seed, computed in the
+   ORIGINAL (non-debiased) feature space.
+4. **Fusion, area weight, and the final guarded 2-means cutoff.**
+
+Fusion is multiplicative: ``S_k = SiLU(s_patch_k) * s_intra_k``. SiLU gates
+``s_patch`` smoothly (a negative semantic match is heavily damped rather than
+exactly zeroed, so it cannot flip the sign of a positive structural one), and
+the product then acts as an AND-gate — a cluster with a strong semantic match
+but weak structural similarity to the seeds, or vice versa, gets crushed toward
+zero even though one signal was strong.
+"""
+from __future__ import annotations
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from .gmm import gmm_bayes_threshold_calibrated, kmeans_1d_threshold_guarded
+from .clustering import compute_cluster_prototypes
+from .scoring import (
+    DEFAULT_CHUNK_SIZE,
+    aggregate_shielded_penalty,
+    blended_positive_part,
+)
+
+
+def _gmm_seed_indices(s_patch: torch.Tensor, gmm_offset: float) -> torch.Tensor:
+    """Candidate seed set: clusters clearing a per-tile GMM Bayes crossing plus a
+    purity margin. Falls back to the single argmax cluster when the fit cannot
+    run (too few matched clusters) or finds no prominent foreground mode.
+
+    The margin is deliberately stricter than the natural valley: seeds only need
+    to be *pure*, not complete, because the ``s_intra`` stage pulls in the fringe.
+    """
+    s_np = s_patch.detach().to(torch.float64).cpu().numpy()
+    thr, _ = gmm_bayes_threshold_calibrated(s_np, offset=gmm_offset)
+    if np.isfinite(thr):
+        seed_local = torch.nonzero(s_patch >= thr, as_tuple=False).squeeze(1)
+        if seed_local.numel() > 0:
+            return seed_local
+    return torch.argmax(s_patch).reshape(1)
+
+
+def asymmetric_cluster_scores(protos_matched: torch.Tensor,
+                              valid_centroids: torch.Tensor | None,
+                              global_mean: torch.Tensor | None,
+                              bg_bank: torch.Tensor | None,
+                              *, bg_beta: float, bg_top_k: int, shield_lambda: float,
+                              penalty_power: float, hybrid_alpha: float) -> torch.Tensor:
+    """Per-cluster ``s_patch_k`` — the §4 equation applied to cluster prototypes::
+
+        s_patch[k] = max_c cos(p_k, mu_c)                                  # multi-modal positive
+                   - beta * ( mean_topk ReLU( cos(p_k, m_i)
+                              - lambda * cos(mu_global, m_i) ) )^rho       # shielded penalty
+
+    Note the asymmetry, which is the design: **many anchors to match against,
+    one anchor to shield with.** A distractor can resemble a single foreground
+    mode, but the shield is computed against the aggregate ``global_mean``, so it
+    cannot hide behind one noise mode.
+
+    ``protos_matched`` is (M, C) debiased and L2-normalized. An empty ``bg_bank``
+    collapses the score to the positive part; empty ``valid_centroids`` yields a
+    zero positive part.
+    """
+    M = protos_matched.shape[0]
+    if valid_centroids is None or valid_centroids.shape[0] == 0:
+        positive = torch.zeros(M, device=protos_matched.device, dtype=protos_matched.dtype)
+    else:
+        positive = (protos_matched @ valid_centroids.T).max(dim=1).values
+
+    if global_mean is not None:
+        positive = blended_positive_part(
+            protos_matched, positive, global_mean.unsqueeze(0), hybrid_alpha, DEFAULT_CHUNK_SIZE)
+
+    if bg_bank is None or bg_bank.shape[0] == 0 or global_mean is None:
+        return positive
+
+    bg = F.normalize(bg_bank, p=2, dim=1)                      # (N_bg, C)
+    cluster_bg = protos_matched @ bg.T                         # (M, N_bg)  cos(p_k, m_i)
+    global_bg = (global_mean.unsqueeze(0) @ bg.T).squeeze(0)   # (N_bg,)    cos(mu_global, m_i)
+    k = min(bg_top_k, bg.shape[0])
+    fwd_sim, fwd_idx = cluster_bg.topk(k, dim=1)
+    gated = (fwd_sim - shield_lambda * global_bg[fwd_idx]).clamp_min(0.0)
+    return positive - aggregate_shielded_penalty(gated, bg_beta, penalty_power)
+
+
+def aggregate(candidate_mask: torch.Tensor, cluster_labels: torch.Tensor,
+              cluster_protos: torch.Tensor, K: int, feat_tgt: torch.Tensor,
+              h: int, w: int, *, valid_centroids: torch.Tensor | None,
+              global_mean: torch.Tensor | None, seed_bg_bank: torch.Tensor | None,
+              params) -> tuple[torch.Tensor, dict | None]:
+    """Final (h, w) boolean mask for one tile, plus a diagnostics dict.
+
+    Matched clusters are those containing at least one candidate patch. Seeds are
+    the confident subset of those; every matched cluster is then kept or dropped
+    by the guarded 2-means split on ``S_k``, with seeds unioned back in
+    unconditionally — a seed that fails its own post-area-weight ``S_k`` still
+    survives.
+
+    ``params`` supplies the tunables (see :class:`INSID3.models.insid3.SeedParams`).
+    """
+    device = cluster_labels.device
+    matched_mask = candidate_mask & (cluster_labels >= 0)
+    if matched_mask.sum() == 0:
+        return candidate_mask, None
+
+    matched_ids = cluster_labels[matched_mask].unique()
+    protos_matched = cluster_protos[matched_ids]                # (M, C) debiased, L2-normed
+    s_patch = asymmetric_cluster_scores(
+        protos_matched, valid_centroids, global_mean, seed_bg_bank,
+        bg_beta=params.bg_beta, bg_top_k=params.bg_top_k,
+        shield_lambda=params.shield_lambda, penalty_power=params.penalty_power,
+        hybrid_alpha=params.hybrid_alpha)
+
+    # Seed set, then the hard confidence gate. This is the single most
+    # consequential veto in the pipeline: there is no fallback past it. A tile
+    # whose best cluster cannot clear the floor returns EMPTY, even though §4
+    # found candidate patches and the GMM's argmax fallback nominated one. When a
+    # tile is unexpectedly blank, check this first.
+    seed_local = _gmm_seed_indices(s_patch, params.seed_gmm_offset)
+    seed_local = seed_local[s_patch[seed_local] >= params.seed_confidence_floor]
+    if seed_local.numel() == 0:
+        return torch.zeros(h, w, dtype=torch.bool, device=device), None
+
+    # Intra-similarity in the ORIGINAL, non-debiased space: debiasing strips the
+    # positional component that carries *structural* similarity, which is
+    # precisely what this term wants to measure. Max-pooling over seeds means a
+    # cluster survives by matching any ONE mode.
+    feat_tgt_flat = feat_tgt[0].reshape(feat_tgt.shape[1], -1).permute(1, 0)
+    orig_protos = compute_cluster_prototypes(feat_tgt_flat, cluster_labels.view(-1), K)
+    seed_protos = orig_protos[matched_ids[seed_local]]
+    s_intra = (orig_protos[matched_ids] @ seed_protos.T).max(dim=1).values
+
+    S_k = F.silu(s_patch) * s_intra
+
+    # Area weight: the candidate-covered fraction of each matched cluster,
+    # softened by an exponent. Without it a small candidate-aligned sub-region can
+    # drag a much larger, semantically-mixed cluster above threshold — one true
+    # roof pulling in the whole block it was clustered with. The exponent softens
+    # rather than applies the veto raw, because the candidate mask is sparse by
+    # design and genuine clusters are often only partially covered.
+    all_ids, all_counts = cluster_labels[cluster_labels >= 0].unique(return_counts=True)
+    total_by_id = torch.zeros(K, device=device)
+    total_by_id[all_ids] = all_counts.float()
+    cand_ids, cand_counts = cluster_labels[matched_mask].unique(return_counts=True)
+    cand_by_id = torch.zeros(K, device=device)
+    cand_by_id[cand_ids] = cand_counts.float()
+    area_weight = (cand_by_id[matched_ids] / total_by_id[matched_ids]).clamp(0.0, 1.0)
+    S_k = S_k * area_weight.clamp_min(1e-6).pow(params.area_weight_delta)
+
+    keep_np, kmeans_info = kmeans_1d_threshold_guarded(
+        S_k.detach().to(torch.float64).cpu().numpy(),
+        min_r2=params.kmeans_min_r2,
+        absolute_bg_veto=params.kmeans_absolute_bg_veto,
+        absolute_fg_pass=params.kmeans_absolute_fg_pass)
+    keep_local = torch.from_numpy(keep_np).to(device=device)
+    keep_local[seed_local] = True  # seeds always kept
+
+    diagnostics = {
+        "matched_ids": matched_ids.detach(),
+        "s_patch": s_patch.detach(),
+        "s_intra": s_intra.detach(),
+        "S_k": S_k.detach(),
+        "seed_local": seed_local.detach(),
+        "kmeans_info": kmeans_info,
+    }
+
+    keep_set = torch.zeros(K, dtype=torch.bool, device=device)
+    keep_set[matched_ids[keep_local]] = True
+    final_mask = torch.zeros(h, w, dtype=torch.bool, device=device)
+    valid = cluster_labels >= 0
+    final_mask[valid] = keep_set[cluster_labels[valid]]
+    return final_mask, diagnostics
