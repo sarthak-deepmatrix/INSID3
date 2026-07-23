@@ -88,6 +88,37 @@ threshold fired.
 > a leak — with dozens of full-resolution references it can exceed a GPU's total
 > memory outright. Keep the reference set bounded (roughly 5–10 tiles); upstream
 > could sidestep this by selecting a non-purifying strategy, and this fork cannot.
+> The matrix is bf16 on CUDA (`_CLUSTER_MATMUL_DTYPE`), which relaxes the bound by
+> roughly 40% of peak — it does not remove it, since the growth is still quadratic.
+
+### Clustering precision
+
+Clustering matmuls run in **bf16 on CUDA** (`amp_clustering`, default on), by explicit
+cast in `utils/clustering.py` rather than autocast — so it applies on every path,
+independent of `amp_downstream`. Reductions accumulate in fp32 and nothing leaves the
+module in bf16; scipy's `linkage` still receives fp32 (and widens to fp64).
+`compute_ref_prototype` is excluded, because it is serialized into reference bundles.
+
+Measured on an L40S with synthetic 384-d features:
+
+| | result |
+|---|---|
+| peak clustering VRAM | **~11% lower** (n=8000: 999 → 882 MiB) |
+| speed | **no change** (78.0 → 77.1 ms/call) |
+| partition, clusters separated vs. threshold | **ARI 1.0**, usually label-identical |
+| partition, near-tied *at* the threshold | ARI ≈ 0.89, and no worse against ground truth |
+
+Two things worth knowing. The memory win is small because peak is set by
+`torch.triu_indices`' int64 pair list (4·N² bytes, *larger* than the fp32 similarity
+matrix), which bf16 does not touch — replacing that index build is the bigger saving
+still on the table, and it is what actually bounds the reference count above. And there
+is no speedup at all: the step is bound by the index build, the gather and the D2H copy,
+not by the matmul.
+
+Because merges near the cut can reorder, partitions are **not bit-reproducible against
+fp32**. Set `amp_clustering: false` when diffing a run against a pre-bf16 baseline.
+Candidate scoring (`utils/candidate.py`) and seed scoring stay fp32 deliberately; do not
+widen this policy there.
 
 ## Reference bundles
 

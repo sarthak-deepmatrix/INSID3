@@ -55,6 +55,7 @@ def build_insid3(
     amp_dtype: str = "none",
     cluster_workers: int = 0,
     amp_downstream: bool = False,
+    amp_clustering: bool = True,
     normalization: str = "sat",
 ) -> INSID3:
     """Build a frozen INSID3 model. Keyword-only — every argument is a tunable."""
@@ -75,6 +76,7 @@ def build_insid3(
         amp_dtype=amp_dtype,
         cluster_workers=cluster_workers,
         amp_downstream=amp_downstream,
+        amp_clustering=amp_clustering,
         normalization=normalization,
     )
     for param in model.parameters():

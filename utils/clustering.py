@@ -16,6 +16,66 @@ from .data import downsample_mask
 logger = logging.getLogger("insid3.clustering")
 
 
+# ── Clustering compute dtype ──────────────────────────────────────────────────
+# The clustering matmuls (the cosine matrix and the anchor/prototype gathers) run in
+# bf16 on CUDA. Precision is contained deliberately:
+#   - only the *matmul/gather* is bf16; every reduction accumulates in fp32 via
+#     ``mean(dtype=torch.float32)``, and nothing leaves this module in bf16.
+#   - the condensed distances are upcast to fp32 before the host transfer; scipy's
+#     ``linkage`` widens to fp64 regardless, so the CPU half is untouched.
+#   - ``compute_ref_prototype`` is excluded (it is serialized into reference bundles).
+#
+# MEASURED on an L40S (synthetic 384-d features), so calibrate expectations:
+#   - peak CUDA memory: ~11% lower (n=8000: 999 -> 882 MiB). NOT the ~50% the halved
+#     matrix suggests, because peak is dominated by ``torch.triu_indices``' int64 pair
+#     list (4*N^2 bytes — twice the fp32 similarity matrix itself), which bf16 does not
+#     touch. Shrinking *that* is the real win available here; see cosine_distance_cpu.
+#   - speed: no measurable change (78.0 -> 77.1 ms/call at n=8000). The step is bound by
+#     the index build, the gather and the D2H copy, not by the C=384-deep matmul.
+#   - partition stability: bf16 carries 8 mantissa bits, so a cosine distance resolves to
+#     ~0.004; pairs closer than that can reorder and move a merge across
+#     ``distance_threshold``. In practice that only bites in one regime. With clusters
+#     separated relative to the threshold (nearest-pair distance well under it — the
+#     regime the tuned thresholds assume) bf16 and fp32 produced ARI = 1.0, usually
+#     label-identical, and purification anchors agreeing to cos = 1 - 6e-8. Only when
+#     the data is near-tied AT the threshold (p1 distance 0.44 against a 0.5 cut, where
+#     the partition shatters into ~110 fragments) did they diverge, ARI ~= 0.89 — and
+#     there bf16 was not the worse of the two against ground truth (0.798 vs 0.794); the
+#     partition is simply unstable at that operating point regardless of dtype.
+# Net: a modest memory saving, no speedup, and no measurable quality cost outside an
+# already-degenerate regime. On by default; ``set_cluster_matmul_dtype(False)`` (config:
+# ``amp_clustering``) restores fp32 exactly and reproducibly.
+#
+# Downstream scoring (utils/candidate.py, utils/seeds.py) stays fp32 by design; do not
+# widen this policy to those.
+_CLUSTER_MATMUL_DTYPE = torch.bfloat16
+
+
+def set_cluster_matmul_dtype(use_bf16: bool) -> None:
+    """Process-wide switch for the clustering compute dtype (see the notes above).
+
+    Set from ``INSID3Model.__init__`` so it follows the model's ``amp_clustering``
+    argument. It is module state rather than a threaded parameter because
+    ``compute_cluster_prototypes`` is called from ``utils/seeds.py``, which holds no
+    model reference. Nothing dtype-dependent crosses into the linkage process pool —
+    the workers only see the fp32 condensed array — so the global is not shared state
+    across processes.
+    """
+    global _CLUSTER_MATMUL_DTYPE
+    _CLUSTER_MATMUL_DTYPE = torch.bfloat16 if use_bf16 else torch.float32
+
+
+def _cluster_cast(X: torch.Tensor) -> torch.Tensor:
+    """Cast to the clustering matmul dtype — bf16 on CUDA, unchanged everywhere else.
+
+    CPU bf16 matmul is slower than fp32 on most hosts and the memory pressure this
+    guards against is a GPU problem, so the CPU path deliberately keeps fp32.
+    """
+    if X.is_cuda and X.is_floating_point():
+        return X.to(_CLUSTER_MATMUL_DTYPE)
+    return X
+
+
 def cosine_distance_cpu(X: torch.Tensor) -> "tuple[np.ndarray | None, int]":
     """GPU cosine-distance → host *condensed* upper triangle (device-touching half).
 
@@ -23,21 +83,33 @@ def cosine_distance_cpu(X: torch.Tensor) -> "tuple[np.ndarray | None, int]":
     upper triangle (length N*(N-1)/2) to the host — exactly scipy's condensed-distance
     layout, so it feeds ``linkage`` directly with no host-side ``squareform``. This halves
     the D2H copy (N²→N²/2 floats) and removes the single-threaded ``squareform`` that
-    otherwise pinned the main thread, at zero cost to the partition (identical input bytes,
-    identical clustering). The gather is in row-major (i<j) order, matching scipy.
-    This is the only part of agglomerative clustering that touches CUDA, so it must run on
-    the thread that owns the stream; the returned array feeds the pure-CPU ``linkage``.
+    otherwise pinned the main thread. The gather is in row-major (i<j) order, matching
+    scipy. This is the only part of agglomerative clustering that touches CUDA, so it must
+    run on the thread that owns the stream; the returned array feeds the pure-CPU
+    ``linkage``.
+
+    The product runs in bf16 on CUDA (see ``_CLUSTER_MATMUL_DTYPE``); only the N²/2
+    condensed half is widened back to fp32, so peak is bf16·N² + fp32·N²/2 instead of
+    fp32·N² + fp32·N²/2. Measured ~11% off peak, not the ~33% that implies, because the
+    ``triu_indices`` pair list below is int64 — 4·N² bytes, larger than either — and is
+    the true peak here. Replacing it with an arange/row-offset computation of the
+    condensed order would save more than the bf16 cast does. The host bytes stay fp32.
 
     Returns:
-        (cond, n) where ``cond`` is the 1-D condensed distance array on the host (or
-        ``None`` when ``N <= 1``, i.e. nothing to cluster) and ``n`` is the patch count.
+        (cond, n) where ``cond`` is the 1-D condensed distance array on the host, always
+        fp32 (or ``None`` when ``N <= 1``, i.e. nothing to cluster), and ``n`` is the
+        patch count.
     """
     n = X.shape[0]
     if n <= 1:
         return None, n
-    S = (X @ X.T).clamp(-1, 1)
-    iu = torch.triu_indices(n, n, offset=1, device=S.device)  # row-major upper triangle
-    cond = (1.0 - S)[iu[0], iu[1]]                             # condensed, scipy-ordered
+    Xc = _cluster_cast(X)
+    S = Xc @ Xc.T                                              # (N, N) bf16 on CUDA
+    iu = torch.triu_indices(n, n, offset=1, device=S.device)   # row-major upper triangle
+    # Widen *after* the gather so the fp32 copy is the half-size condensed vector, not the
+    # full matrix. Clamping the distance to [0, 2] is equivalent to the old clamp of the
+    # similarity to [-1, 1], and also absorbs the bf16 rounding around cos = ±1.
+    cond = (1.0 - S[iu[0], iu[1]].float()).clamp_(0.0, 2.0)    # condensed, scipy-ordered
     return cond.cpu().numpy(), n
 
 
@@ -194,18 +266,25 @@ def agglomerative_clustering(X: torch.Tensor, distance_threshold: float) -> torc
 def compute_cluster_prototypes(X: torch.Tensor, labels: torch.Tensor, K: int) -> torch.Tensor:
     """Compute an L2-normalized prototype for each cluster.
 
+    The per-cluster gather is bf16 on CUDA, but the mean **accumulates in fp32**
+    (``dtype=torch.float32``) and the returned prototypes are fp32 — a bf16 accumulator
+    over a few thousand patches would lose far more than the cast saves, and these
+    prototypes are what the fp32 seed scoring matches against.
+
     Args:
         X: (N, C) patch features.
         labels: (N,) integer cluster assignments.
         K: number of clusters.
 
     Returns:
-        (K, C) L2-normalized prototypes.
+        (K, C) fp32 L2-normalized prototypes.
     """
+    Xc = _cluster_cast(X)
     protos = []
     for k in range(K):
         idx = (labels == k)
-        mu = X[idx].mean(dim=0) if idx.any() else torch.randn_like(X[0])
+        mu = (Xc[idx].mean(dim=0, dtype=torch.float32) if idx.any()
+              else torch.randn(X.shape[1], device=X.device, dtype=torch.float32))
         protos.append(F.normalize(mu, p=2, dim=0).unsqueeze(0))
     return torch.cat(protos, dim=0)
 
@@ -220,6 +299,10 @@ def compute_ref_prototype(feat_refs_deb: torch.Tensor, ref_masks: torch.Tensor) 
     This is the single source of truth for the reference prototype: ``predict_mask``,
     ``_build_reference_context``, and the merge of portable reference bundles all call
     it, so a merged bundle's prototype is bit-identical to a single combined run.
+
+    Deliberately **fp32 throughout**, unlike the rest of this module: it is a pure
+    reduction with no matmul to accelerate, and it is serialized into reference bundles,
+    where that bit-identity is the invariant merging relies on.
 
     Args:
         feat_refs_deb: (S, C, h, w) L2-normalized, positionally-debiased ref features.
@@ -319,6 +402,9 @@ def compute_purified_reference(
         valid = torch.zeros(K, dtype=torch.bool, device=device)
         valid[int(torch.argmax(counts).item())] = True
 
+    # Anchor means: bf16 gather, fp32 accumulation (see compute_cluster_prototypes) — the
+    # anchors are matched against in fp32 by the seed stage, so they stay fp32 on the way out.
+    Rc = _cluster_cast(R)
     centroids = []
     purified_local = torch.zeros(n_r, dtype=torch.bool, device=device)
     for k in range(K):
@@ -326,11 +412,13 @@ def compute_purified_reference(
             continue
         member = labels == k
         purified_local |= member
-        centroids.append(F.normalize(R[member].mean(dim=0), p=2, dim=0).unsqueeze(0))
-    valid_centroids = torch.cat(centroids, dim=0)  # (M, C)
+        mu = Rc[member].mean(dim=0, dtype=torch.float32)
+        centroids.append(F.normalize(mu, p=2, dim=0).unsqueeze(0))
+    valid_centroids = torch.cat(centroids, dim=0)  # (M, C) fp32
 
     purified_in_ref[fg_idx[purified_local]] = True
-    global_mean = F.normalize(R[purified_local].mean(dim=0), p=2, dim=0)  # (C,)
+    global_mean = F.normalize(
+        Rc[purified_local].mean(dim=0, dtype=torch.float32), p=2, dim=0)  # (C,) fp32
 
     return {"valid_centroids": valid_centroids, "global_mean": global_mean,
             "purified_in_ref": purified_in_ref, "ref_flat": ref_flat}

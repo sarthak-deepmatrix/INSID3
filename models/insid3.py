@@ -20,6 +20,7 @@ from ..utils.clustering import (
     compute_cluster_prototypes,
     compute_ref_prototype,
     compute_purified_reference,
+    set_cluster_matmul_dtype,
 )
 from ..utils.data import build_transform, load_image, load_mask
 from ..utils.refinement import upsample_mask
@@ -89,6 +90,7 @@ class INSID3(nn.Module):
         amp_dtype: str = "none",
         cluster_workers: int = 0,
         amp_downstream: bool = False,
+        amp_clustering: bool = True,
         normalization: str = "sat",
     ):
         super().__init__()
@@ -114,10 +116,17 @@ class INSID3(nn.Module):
         self._amp_dtype = torch.bfloat16 if amp_dtype == "bf16" else None
         # Optional bf16 autocast for the POST-encode matmuls (candidate + finalize), the
         # two remaining GPU poles. A speed/accuracy trade-off: it perturbs the candidate
-        # candidate score slightly. Clustering distance
-        # is deliberately kept fp32 by callers so cluster labels don't shift discretely.
+        # score slightly. It does NOT govern clustering, which carries its own explicit
+        # bf16 policy (see amp_clustering below).
         # Mutable so the preview app can toggle it live (like bg_beta) without a rebuild.
         self._amp_downstream = bool(amp_downstream)
+        # bf16 for the clustering matmuls (utils/clustering.py). On by default. Unlike
+        # amp_downstream this shifts cluster labels *discretely* — near-tied pairs can
+        # merge in a different order — so partitions are not reproducible against fp32.
+        # Set False when comparing against an fp32 baseline or chasing a label change.
+        # Process-wide, not per-instance: see set_cluster_matmul_dtype's docstring.
+        self.amp_clustering = bool(amp_clustering)
+        set_cluster_matmul_dtype(self.amp_clustering)
         self.image_size = image_size
         self.svd_components = svd_components
         self.target_cluster_distance_threshold = target_cluster_distance_threshold
@@ -425,8 +434,9 @@ class INSID3(nn.Module):
         """Optional bf16 autocast for the post-encode candidate + finalize matmuls.
 
         A speed/accuracy trade-off toggled via ``self._amp_downstream`` (no-op on CPU).
-        Clustering distance is left fp32 by callers, so only the matching/aggregation
-        matmuls run bf16; the small candidate-threshold drift is absorbed by the
+        This context covers the matching/aggregation matmuls only. The clustering
+        distance is not governed by it either way: ``utils/clustering.py`` casts to bf16
+        explicitly, so it is bf16 on CUDA even with ``amp_downstream`` off.
         Returns a nullcontext when disabled.
         """
         if self._amp_downstream and str(self.device).startswith("cuda"):
@@ -564,7 +574,8 @@ class INSID3(nn.Module):
         if candidate_mask.sum() == 0:
             return self._finalize_mask(candidate_mask, tgt_image)
 
-        # Clustering stays fp32 (no autocast) so the partition is bit-for-bit unchanged.
+        # Clustering carries its own bf16 policy inside utils/clustering.py (explicit
+        # casts, not autocast, so it applies on every path regardless of amp_downstream).
         # Debiased features -- see predict_mask / _encode_chunk for the other two sites.
         feat_tgt_deb_flat = feat_tgt_deb[0].reshape(C, -1).permute(1, 0)
         cluster_labels = agglomerative_clustering(feat_tgt_deb_flat, self.target_cluster_distance_threshold).reshape(h, w)
