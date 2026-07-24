@@ -50,11 +50,15 @@ thresholds fit fresh per tile on the continuous score itself — no fixed
     gets crushed toward zero even though one signal was strong.
 
 The Seed GMM falls back to the single argmax cluster when it can't fit (too few
-matched clusters) or finds no prominent foreground mode — the same "at least
-one seed" guarantee the old fixed thresholds provided via their own fallback.
-The Final threshold step degenerates to seeds-only (``keep_local`` all-False
-before the seed union) when ``KMEANS_ABSOLUTE_BG_VETO`` fires because even the
-best ``S_k`` in the tile can't plausibly be foreground.
+matched clusters) or finds no prominent foreground mode. That fallback no longer
+guarantees a seed, though: every candidate seed (GMM-selected or the argmax
+fallback) must also clear ``SEED_CONFIDENCE_FLOOR`` on its raw ``s_patch`` score
+to actually anchor the tile — if none does, the tile gets ZERO seeds and
+``aggregate()`` returns an empty mask outright, rather than always keeping at
+least one low-confidence cluster. The Final threshold step (the guarded 1D
+2-means split on ``S_k``) still degenerates to seeds-only (``keep_local``
+all-False before the seed union) when ``KMEANS_ABSOLUTE_BG_VETO`` fires because
+even the best ``S_k`` in the tile can't plausibly be foreground.
 
 Strategies hold a back-reference to the owning ``INSID3`` model and read its
 live-tunable config (``merge_threshold`` / ``bg_beta`` / …) at call time.
@@ -88,20 +92,26 @@ SEED_GMM_OFFSET = 0.15
 #     this fraction of the S_k variance (a real bimodal separation); below it,
 #     falls back to a plain midpoint threshold between the two guard bounds.
 KMEANS_ABSOLUTE_BG_VETO = 0.30
-KMEANS_ABSOLUTE_FG_PASS = 0.70
+KMEANS_ABSOLUTE_FG_PASS = 0.40
 KMEANS_MIN_R2 = 0.60
 
-# Hard per-cluster floor applied AFTER the guarded 2-means decision (see
-# aggregate() below): a cluster with S_k < KMEANS_SELECTION_FLOOR is never
-# selected even if the 2-means split (or a bg_veto/fg_pass/midpoint_fallback
-# branch) put it in the keep set -- e.g. a low-but-not-veto'd tile (max S_k
-# just above KMEANS_ABSOLUTE_BG_VETO) whose 2-means split still separates its
-# clusters into a "low"/"high" pair both sitting under real confidence. Only
-# bites in the kmeans_split branch: fg_pass requires min > 0.70 and
-# midpoint_fallback thresholds at 0.50, both already above this floor. Does
-# NOT apply to seed clusters (unioned in unconditionally regardless, same as
-# every other guard here -- see keep_local[seed_local] = True).
+# No longer applied in aggregate() -- the final-selection hard floor on S_k
+# was removed (see SEED_CONFIDENCE_FLOOR below for its replacement, which
+# gates seed_local instead of the post-split keep set). Kept as a module
+# attribute only because insid3_seed_cluster_visual.py /
+# insid3_sk_separability_ridgeline.py / insid3_sk_ridgeline_plot.py /
+# insid3_linear_kde_ridgelines.py still read it to draw the historical floor
+# line on their diagnostic plots.
 KMEANS_SELECTION_FLOOR = 0.38
+
+# Hard confidence floor on the SEED score itself (s_patch, not S_k): a cluster
+# chosen by _select_seeds (GMM-selected, the single Star anchor, or the
+# argmax fallback inside _gmm_seed_indices) only becomes an actual seed if it
+# also clears this bar. Unlike the old KMEANS_SELECTION_FLOOR (which never
+# touched seeds -- they were unioned in unconditionally), this can zero out
+# the seed set entirely: a tile with no cluster confident enough to anchor on
+# gets an empty final mask instead of being forced onto a low-confidence seed.
+SEED_CONFIDENCE_FLOOR = 0.43
 
 # Softening exponent applied to the area weight before it multiplies S_k (see
 # module docstring / _AsymmetricSeedStrategy.aggregate): area_weight**AREA_WEIGHT_DELTA.
@@ -310,14 +320,17 @@ class _AsymmetricSeedStrategy(SeedStrategy):
           - ``multi_anchor``: seed set = clusters clearing the Seed GMM (see
             ``_gmm_seed_indices``), with a fallback to the single argmax.
 
-        Intra-similarity is the max cosine (original, non-debiased feature space) to
-        ANY seed, so a candidate survives if it structurally matches one mode. The
-        final mask is the union of the seed clusters and every candidate cluster
-        whose ``S_k`` (combined via the model's ``sk_fusion_method`` -- ``"additive"``
-        or ``"multiplicative"``, see module docstring) survives the guarded 1D
-        2-means split (see module docstring point 2 /
-        ``models.adaptive_threshold.kmeans_1d_threshold_guarded``) fit fresh on
-        ``S_k`` itself (no fixed ``seed_alpha``). ``S_k`` is then scaled by a
+        Every candidate seed from either topology must then clear
+        ``SEED_CONFIDENCE_FLOOR`` on its raw ``s_patch`` score to actually become a
+        seed; if none does, the tile has ZERO seeds and this returns an empty mask
+        immediately (see module docstring). Intra-similarity is the max cosine
+        (original, non-debiased feature space) to ANY surviving seed, so a candidate
+        survives if it structurally matches one mode. The final mask is the union of
+        the seed clusters and every candidate cluster whose ``S_k`` (combined via the
+        model's ``sk_fusion_method`` -- ``"additive"`` or ``"multiplicative"``, see
+        module docstring) survives the guarded 1D 2-means split (see module docstring
+        point 2 / ``models.adaptive_threshold.kmeans_1d_threshold_guarded``) fit fresh
+        on ``S_k`` itself (no fixed ``seed_alpha``). ``S_k`` is then scaled by a
         softened area weight (candidate-covered fraction of the cluster, see
         ``AREA_WEIGHT_DELTA``) before that split -- a veto against Cluster
         Bleed. Seeds are unioned in regardless of their post-weight ``S_k``.
@@ -338,6 +351,14 @@ class _AsymmetricSeedStrategy(SeedStrategy):
 
         # Seed set (indices into matched_ids) — topology-specific.
         seed_local = self._select_seeds(s_patch, s_patch_pos)
+
+        # Hard confidence gate on the seed score itself (SEED_CONFIDENCE_FLOOR): a
+        # cluster must clear this bar on its raw s_patch to actually anchor as a
+        # seed, even if _select_seeds chose it via its own argmax fallback. There is
+        # no further fallback past this point -- a tile can end up with zero seeds.
+        seed_local = seed_local[s_patch[seed_local] >= SEED_CONFIDENCE_FLOOR]
+        if seed_local.numel() == 0:
+            return torch.zeros(h, w, dtype=torch.bool, device=device)
 
         # Multi-modal intra-similarity: max cosine (original space) to any seed cluster.
         feat_tgt_flat = feat_tgt[0].reshape(feat_tgt.shape[1], -1).permute(1, 0)
@@ -377,7 +398,6 @@ class _AsymmetricSeedStrategy(SeedStrategy):
             return_info=True,
         )
         keep_local = torch.from_numpy(keep_local_np).to(device=device)
-        keep_local &= S_k >= KMEANS_SELECTION_FLOOR                  # hard per-cluster confidence floor
         keep_local[seed_local] = True                               # seeds always kept
 
         # Stash the per-matched-cluster seed-stage scores for external capture
