@@ -56,7 +56,7 @@ class SeedParams:
     # covered targets aren't crushed alongside genuine cluster bleed.
     area_weight_delta: float = 0.5
     kmeans_absolute_bg_veto: float = 0.30
-    kmeans_absolute_fg_pass: float = 0.70
+    kmeans_absolute_fg_pass: float = 0.50
     kmeans_min_r2: float = 0.60
 
 # Encoder input normalization presets. "sat" is tuned for satellite imagery
