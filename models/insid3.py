@@ -24,7 +24,7 @@ from ..utils.clustering import (
 )
 from ..utils.data import build_transform, load_image, load_mask
 from ..utils.refinement import upsample_mask
-from ..utils.candidate import build_bg_bank, build_candidate_context, locate_candidates, target_grid_hw
+from ..utils.candidate import AMP_DTYPES, build_candidate_context, locate_candidates, target_grid_hw
 from ..utils.seeds import aggregate as aggregate_clusters
 
 logger = logging.getLogger(__name__)
@@ -84,6 +84,7 @@ class INSID3(nn.Module):
         cluster_distance_threshold: float = 0.35,
         purify_min_population: float = 0.05,
         purify_distance_threshold: float = 0.35,
+        amp_candidate: str = "none",
         hybrid_cluster_tbs_smooth: bool = True,
         analyze_scores_min_score: float = 0.25,
         seed_params: SeedParams | None = None,
@@ -158,6 +159,14 @@ class INSID3(nn.Module):
         # x -> 1-x. The inversion is gone; do not reintroduce it.
         self.purify_min_population = purify_min_population
         self.purify_distance_threshold = purify_distance_threshold
+        # Autocast dtype for the candidate scorer only ("none" | "fp16" | "bf16").
+        # Deliberately NOT governed by amp_downstream: the candidate selection is a
+        # hard argmax, so this flips discrete decisions. Validated here rather than
+        # at first use so a bad value fails at build time.
+        if amp_candidate not in AMP_DTYPES:
+            raise ValueError(
+                f"amp_candidate must be one of {sorted(AMP_DTYPES)}, got {amp_candidate!r}")
+        self.amp_candidate = amp_candidate
 
         self.positional_basis = self._build_positional_basis(self.device)
 
@@ -396,12 +405,19 @@ class INSID3(nn.Module):
         # Phase 1: purify the raw reference mask into multi-modal positive anchors.
         purif = compute_purified_reference(
             feat_refs_deb[0], ref_masks, self.purify_min_population, self.purify_distance_threshold)
-        seed_bg_bank = build_bg_bank(feat_refs_deb, ref_masks)
 
         # Candidate localization — same code as the batched path, so the
         # single-tile and batched paths agree.
         scoring_ctx = build_candidate_context(
             feat_refs_deb[0], ref_masks, self.cluster_distance_threshold)
+        # The seed stage's background bank IS the scorer's: build_candidate_context
+        # already called build_bg_bank on these exact inputs. Aliasing rather than
+        # rebuilding saves a full (N_bg, C) copy — near a whole extra copy of the
+        # reference features, since background rects contribute every patch. Safe
+        # because every consumer is read-only (scoring.topk_similarities, and
+        # seeds.py's out-of-place F.normalize).
+        seed_bg_bank = scoring_ctx.bg_bank
+
         candidate_mask = self._candidate_mask(feat_tgt_deb, {"C": C, "scoring_ctx": scoring_ctx})
         if candidate_mask.sum() == 0:
             return self._finalize_mask(candidate_mask, tgt_image)
@@ -515,8 +531,14 @@ class INSID3(nn.Module):
         # (valid_centroids, global_mean) plus the purified spatial union.
         ctx.update(compute_purified_reference(
             feat_refs_deb, ref_masks, self.purify_min_population, self.purify_distance_threshold))
-        # Background bank for the seed-stage penalty shield.
-        ctx["seed_bg_bank"] = build_bg_bank(feat_refs_deb.unsqueeze(0), ref_masks)
+        # Background bank for the seed-stage penalty shield. This is the SAME bank
+        # build_candidate_context just built from the same feat_refs_deb/ref_masks, so
+        # it is aliased rather than rebuilt: the second build_bg_bank call was a full
+        # duplicate (N_bg, C) tensor held for the whole run, and background rects
+        # contribute every one of their patches. Every consumer reads it without
+        # mutating (scoring.topk_similarities; seeds.py normalizes out-of-place), so
+        # sharing one tensor is safe.
+        ctx["seed_bg_bank"] = ctx["scoring_ctx"].bg_bank
         return ctx
 
     def _candidate_mask(self, feat_tgt_deb: torch.Tensor, ctx: dict) -> torch.Tensor:
@@ -529,7 +551,8 @@ class INSID3(nn.Module):
             feat_tgt_deb, ctx["scoring_ctx"], beta=p.bg_beta, top_k=p.bg_top_k,
             shield_lambda=p.shield_lambda, penalty_power=p.penalty_power,
             hybrid_alpha=p.hybrid_alpha, smooth=self.hybrid_cluster_tbs_smooth,
-            min_score=self.analyze_scores_min_score, C=ctx["C"])
+            min_score=self.analyze_scores_min_score, C=ctx["C"],
+            amp_dtype=self.amp_candidate)
 
     def _aggregate_with_labels(self, feat_tgt: torch.Tensor, feat_tgt_deb: torch.Tensor,
                                tgt_image: torch.Tensor, ctx: dict,

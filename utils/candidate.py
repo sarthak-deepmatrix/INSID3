@@ -126,21 +126,45 @@ def build_candidate_context(feat_refs_deb: torch.Tensor, ref_masks: torch.Tensor
         support_features, support_mask, bg_t, cluster_distance_threshold)
 
 
+AMP_DTYPES = {"none": None, "fp16": torch.float16, "bf16": torch.bfloat16}
+
+
 def locate_candidates(feat_tgt_deb: torch.Tensor, scoring_ctx: ReferenceScoringContext,
                       *, beta: float, top_k: int, shield_lambda: float, penalty_power: float,
                       hybrid_alpha: float, smooth: bool, min_score: float,
-                      C: int) -> torch.Tensor:
+                      C: int, amp_dtype: str = "none") -> torch.Tensor:
     """Boolean (h, w) candidate mask for one target tile.
 
-    Scores run in **fp32 with autocast explicitly disabled** even when
-    ``amp_downstream`` is on: bf16 would perturb borderline patches across the
-    selection boundary, and the selection here is a hard argmax over GMM
+    By default the scores run in **fp32 with autocast explicitly disabled** even
+    when ``amp_downstream`` is on: reduced precision perturbs borderline patches
+    across the selection boundary, and the selection here is a hard argmax over GMM
     responsibilities, so a small numeric shift flips a discrete decision.
+
+    ``amp_dtype`` ("fp16" | "bf16") opts into that trade. The matmuls against the
+    background bank are the largest per-tile work on the candidate path and scale
+    with N_bg, so halving their width is the lever when a big reference set makes
+    scoring — not memory — the wall. It moves candidate masks; treat a run with it
+    on as a different configuration, not a faster identical one. fp16 keeps more
+    mantissa than bf16 (10 bits vs 7) and cosine scores live in [-1, 1], nowhere
+    near its range limit, so fp16 is the better choice of the two here.
     """
     h, w = target_grid_hw(feat_tgt_deb)
     query = feat_tgt_deb[0].reshape(C, -1).T  # (h*w, C)
 
-    with torch.autocast(device_type="cuda", enabled=False):
+    try:
+        amp_torch_dtype = AMP_DTYPES[amp_dtype]
+    except KeyError:
+        raise ValueError(
+            f"amp_dtype must be one of {sorted(AMP_DTYPES)}, got {amp_dtype!r}")
+
+    # Enabled autocast only when asked for AND on CUDA; otherwise the disabled
+    # context still has to be entered, to override an outer _downstream_amp().
+    if amp_torch_dtype is not None and feat_tgt_deb.is_cuda:
+        amp_ctx = torch.autocast(device_type="cuda", dtype=amp_torch_dtype)
+    else:
+        amp_ctx = torch.autocast(device_type="cuda", enabled=False)
+
+    with amp_ctx:
         scores = hybrid_cluster_tbs_scores(
             query, scoring_ctx, beta=beta, top_k=top_k, shield_lambda=shield_lambda,
             penalty_power=penalty_power, hybrid_alpha=hybrid_alpha)
