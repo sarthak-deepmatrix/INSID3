@@ -27,9 +27,10 @@ logger = logging.getLogger("insid3.clustering")
 #
 # MEASURED on an L40S (synthetic 384-d features), so calibrate expectations:
 #   - peak CUDA memory: ~11% lower (n=8000: 999 -> 882 MiB). NOT the ~50% the halved
-#     matrix suggests, because peak is dominated by ``torch.triu_indices``' int64 pair
-#     list (4*N^2 bytes — twice the fp32 similarity matrix itself), which bf16 does not
-#     touch. Shrinking *that* is the real win available here; see cosine_distance_cpu.
+#     matrix suggests, because peak was then dominated by ``torch.triu_indices``' int64
+#     pair list (8*N^2 bytes — four times the bf16 similarity matrix it indexed), which
+#     bf16 does not touch. That index is now a bool mask (1*N^2), so these MEASURED
+#     numbers predate the change and the bf16 share of peak is correspondingly larger.
 #   - speed: no measurable change (78.0 -> 77.1 ms/call at n=8000). The step is bound by
 #     the index build, the gather and the D2H copy, not by the C=384-deep matmul.
 #   - partition stability: bf16 carries 8 mantissa bits, so a cosine distance resolves to
@@ -90,10 +91,17 @@ def cosine_distance_cpu(X: torch.Tensor) -> "tuple[np.ndarray | None, int]":
 
     The product runs in bf16 on CUDA (see ``_CLUSTER_MATMUL_DTYPE``); only the N²/2
     condensed half is widened back to fp32, so peak is bf16·N² + fp32·N²/2 instead of
-    fp32·N² + fp32·N²/2. Measured ~11% off peak, not the ~33% that implies, because the
-    ``triu_indices`` pair list below is int64 — 4·N² bytes, larger than either — and is
-    the true peak here. Replacing it with an arange/row-offset computation of the
-    condensed order would save more than the bf16 cast does. The host bytes stay fp32.
+    fp32·N² + fp32·N²/2.
+
+    The upper triangle is selected with a **boolean mask, not** ``triu_indices``. That
+    used to be the true peak here: an int64 pair list of 2·(N²/2)·8 = 8·N² bytes, four
+    times the bf16 matrix it indexed (134 MB against 34 MB at N=4096), which is why the
+    bf16 cast only took ~11% off peak instead of the ~33% it implies. A bool mask is
+    1·N² bytes — 8× smaller — and ``masked_select`` returns elements in row-major order,
+    which IS scipy's condensed (i<j) layout, so the ordering contract is unchanged. A
+    per-row ``cat`` of ``S[i, i+1:]`` slices would drop the helper entirely, at the cost
+    of an N-iteration Python loop per tile; the mask keeps it one vectorized op. The host
+    bytes stay fp32.
 
     Returns:
         (cond, n) where ``cond`` is the 1-D condensed distance array on the host, always
@@ -105,11 +113,12 @@ def cosine_distance_cpu(X: torch.Tensor) -> "tuple[np.ndarray | None, int]":
         return None, n
     Xc = _cluster_cast(X)
     S = Xc @ Xc.T                                              # (N, N) bf16 on CUDA
-    iu = torch.triu_indices(n, n, offset=1, device=S.device)   # row-major upper triangle
+    iu = torch.ones(n, n, dtype=torch.bool, device=S.device).triu_(1)  # row-major upper triangle
     # Widen *after* the gather so the fp32 copy is the half-size condensed vector, not the
     # full matrix. Clamping the distance to [0, 2] is equivalent to the old clamp of the
     # similarity to [-1, 1], and also absorbs the bf16 rounding around cos = ±1.
-    cond = (1.0 - S[iu[0], iu[1]].float()).clamp_(0.0, 2.0)    # condensed, scipy-ordered
+    cond = (1.0 - S[iu].float()).clamp_(0.0, 2.0)              # condensed, scipy-ordered
+    del iu, S
     return cond.cpu().numpy(), n
 
 

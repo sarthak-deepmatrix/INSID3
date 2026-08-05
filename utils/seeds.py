@@ -95,7 +95,10 @@ def semantic_cluster_scores(protos_matched: torch.Tensor,
     if bg_bank is None or bg_bank.shape[0] == 0 or global_mean is None:
         return positive
 
-    bg = F.normalize(bg_bank, p=2, dim=1)                      # (N_bg, C)
+    # Pre-normalized by build_candidate_context (the bank is fixed across every tile), so
+    # there is no F.normalize here: it allocated a fresh (N_bg, C) copy on EVERY tile to
+    # recompute a constant.
+    bg = bg_bank                                               # (N_bg, C), unit rows
     cluster_bg = protos_matched @ bg.T                         # (M, N_bg)  cos(p_k, m_i)
     global_bg = (global_mean.unsqueeze(0) @ bg.T).squeeze(0)   # (N_bg,)    cos(mu_global, m_i)
     k = min(bg_top_k, bg.shape[0])

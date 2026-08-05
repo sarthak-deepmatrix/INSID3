@@ -17,6 +17,7 @@ import logging
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from .data import downsample_mask
 from .gmm import analyze_scores
@@ -111,7 +112,10 @@ def build_candidate_context(feat_refs_deb: torch.Tensor, ref_masks: torch.Tensor
                 else torch.zeros((0, C), dtype=torch.float32, device=device))
 
     fg_t = _prep(build_fg_bank(feat_refs_deb5, ref_masks))
-    bg_t = _prep(build_bg_bank(feat_refs_deb5, ref_masks))
+    # Normalized ONCE here, so consumers can skip a per-tile F.normalize of the whole
+    # bank. feat_refs_deb is already L2-normalized per patch, so this is idempotent —
+    # the values are unchanged, only the redundant per-tile (N_bg, C) allocation goes.
+    bg_t = F.normalize(_prep(build_bg_bank(feat_refs_deb5, ref_masks)), p=2, dim=1)
     if bg_t.shape[0] == 0:
         raise ValueError(
             "hybrid_cluster_tbs requires background reference patches, but the "

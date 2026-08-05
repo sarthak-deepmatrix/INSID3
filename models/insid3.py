@@ -304,11 +304,17 @@ class INSID3(nn.Module):
             img_t, size = load_image(t, self._transform, self.device)  # (1, C, H, W)
             tens.append(img_t)
             sizes.append(size)
+        # Only the SHAPE of each target tensor survives into the state dict: _finalize_mask
+        # reads nothing else off it. Keeping the tensors themselves pinned a full
+        # (1, C, image_size, image_size) fp32 image per tile for every chunk in flight
+        # (~12 MiB x batch x depth+1) purely to read two integers.
+        tgt_hw = [tuple(t.shape[-2:]) for t in tens]
         x = torch.cat(tens, dim=0)                                         # (n, C, H, W)
         feats = F.normalize(self._extract_features_2d(x), p=2, dim=1)      # (n, C, h, w)
         feats_deb = self._debias_2d(feats)
 
         n_chunk = len(tens)
+        del tens, x  # the encoder has consumed them; nothing downstream needs the pixels
         with self._downstream_amp():
             cand_masks = [self._candidate_mask(feats_deb[i:i + 1], ctx) for i in range(n_chunk)]
         dists, ns, to_cluster = [None] * n_chunk, [0] * n_chunk, []
@@ -320,7 +326,7 @@ class INSID3(nn.Module):
             feat_flat = feats_deb[i].reshape(C, -1).permute(1, 0)
             dists[i], ns[i] = cosine_distance_cpu(feat_flat)
             to_cluster.append(i)
-        return {"targets": targets, "tensors": tens, "sizes": sizes,
+        return {"targets": targets, "tgt_hw": tgt_hw, "sizes": sizes,
                 "feats": feats, "feats_deb": feats_deb, "cand_masks": cand_masks,
                 "dists": dists, "ns": ns, "to_cluster": to_cluster}
 
@@ -339,18 +345,18 @@ class INSID3(nn.Module):
         """Phase 3 (GPU): resolve labels, then prototypes + aggregation + finalize per tile."""
         labels_np = dict(zip(state["to_cluster"], handle.result()))  # block on the pool (CPU long pole)
         feats, feats_deb = state["feats"], state["feats_deb"]
-        cand_masks, tensors, sizes = state["cand_masks"], state["tensors"], state["sizes"]
+        cand_masks, tgt_hw, sizes = state["cand_masks"], state["tgt_hw"], state["sizes"]
         _, _, h, w = feats_deb.shape
         masks = []
         with self._downstream_amp():  # prototypes + aggregation + upsample (GPU)
-            for i in range(len(tensors)):
+            for i in range(len(tgt_hw)):
                 self._orig_tgt_size = sizes[i]  # _finalize_mask resizes to the per-target size
                 if cand_masks[i].sum() == 0:
-                    masks.append(self._finalize_mask(cand_masks[i], tensors[i]))
+                    masks.append(self._finalize_mask(cand_masks[i], tgt_hw[i]))
                     continue
                 cluster_labels = torch.from_numpy(labels_np[i]).long().to(self.device).reshape(h, w)
                 masks.append(self._aggregate_with_labels(
-                    feats[i:i + 1], feats_deb[i:i + 1], tensors[i], ctx, cand_masks[i], cluster_labels
+                    feats[i:i + 1], feats_deb[i:i + 1], tgt_hw[i], ctx, cand_masks[i], cluster_labels
                 ))
         return masks
 
@@ -420,7 +426,7 @@ class INSID3(nn.Module):
 
         candidate_mask = self._candidate_mask(feat_tgt_deb, {"C": C, "scoring_ctx": scoring_ctx})
         if candidate_mask.sum() == 0:
-            return self._finalize_mask(candidate_mask, tgt_image)
+            return self._finalize_mask(candidate_mask, tgt_image.shape[-2:])
 
         # Fine-grained clustering (debiased features -- see _segment_with_context)
         feat_tgt_deb_flat = feat_tgt_deb[0].reshape(C, -1).permute(1, 0)
@@ -440,7 +446,7 @@ class INSID3(nn.Module):
             params=self.seed_params,
         )
 
-        return self._finalize_mask(pred_mask, tgt_image)
+        return self._finalize_mask(pred_mask, tgt_image.shape[-2:])
 
     # ──────── Inference: semantic correspondence ────────
 
@@ -529,8 +535,15 @@ class INSID3(nn.Module):
             feat_refs_deb, ref_masks, self.cluster_distance_threshold)
         # Phase 1 (§3): purify the raw reference mask into multi-modal anchors
         # (valid_centroids, global_mean) plus the purified spatial union.
-        ctx.update(compute_purified_reference(
-            feat_refs_deb, ref_masks, self.purify_min_population, self.purify_distance_threshold))
+        # Only the anchors are kept. compute_purified_reference also returns ``ref_flat``
+        # (every reference patch, i.e. a FULL extra copy of the reference features) and
+        # ``purified_in_ref``; nothing in this package reads either, and ctx lives for the
+        # whole target run, so retaining them cost S x 16 MiB for nothing. The function's
+        # return contract is unchanged — an external caller still gets them.
+        purif = compute_purified_reference(
+            feat_refs_deb, ref_masks, self.purify_min_population, self.purify_distance_threshold)
+        ctx["valid_centroids"] = purif["valid_centroids"]
+        ctx["global_mean"] = purif["global_mean"]
         # Background bank for the seed-stage penalty shield. This is the SAME bank
         # build_candidate_context just built from the same feat_refs_deb/ref_masks, so
         # it is aliased rather than rebuilt: the second build_bg_bank call was a full
@@ -555,7 +568,7 @@ class INSID3(nn.Module):
             amp_dtype=self.amp_candidate)
 
     def _aggregate_with_labels(self, feat_tgt: torch.Tensor, feat_tgt_deb: torch.Tensor,
-                               tgt_image: torch.Tensor, ctx: dict,
+                               tgt_hw: tuple[int, int], ctx: dict,
                                candidate_mask: torch.Tensor,
                                cluster_labels: torch.Tensor) -> torch.Tensor:
         """Post-clustering target segmentation: prototypes + seed/aggregate + finalize.
@@ -580,7 +593,7 @@ class INSID3(nn.Module):
             seed_bg_bank=ctx.get("seed_bg_bank"),
             params=self.seed_params,
         )
-        return self._finalize_mask(pred_mask, tgt_image)
+        return self._finalize_mask(pred_mask, tgt_hw)
 
     def _segment_with_context(self, feat_tgt: torch.Tensor, feat_tgt_deb: torch.Tensor,
                               tgt_image: torch.Tensor, ctx: dict) -> torch.Tensor:
@@ -595,7 +608,7 @@ class INSID3(nn.Module):
         with self._downstream_amp():
             candidate_mask = self._candidate_mask(feat_tgt_deb, ctx)
         if candidate_mask.sum() == 0:
-            return self._finalize_mask(candidate_mask, tgt_image)
+            return self._finalize_mask(candidate_mask, tgt_image.shape[-2:])
 
         # Clustering carries its own bf16 policy inside utils/clustering.py (explicit
         # casts, not autocast, so it applies on every path regardless of amp_downstream).
@@ -604,7 +617,7 @@ class INSID3(nn.Module):
         cluster_labels = agglomerative_clustering(feat_tgt_deb_flat, self.target_cluster_distance_threshold).reshape(h, w)
         with self._downstream_amp():
             return self._aggregate_with_labels(
-                feat_tgt, feat_tgt_deb, tgt_image, ctx, candidate_mask, cluster_labels
+                feat_tgt, feat_tgt_deb, tgt_image.shape[-2:], ctx, candidate_mask, cluster_labels
             )
 
     # ──────── Positional debiasing ────────
@@ -666,14 +679,18 @@ class INSID3(nn.Module):
 
     # ──────── Mask finalization ────────
 
-    def _finalize_mask(self, mask: torch.Tensor, tgt_image: torch.Tensor) -> torch.Tensor:
+    def _finalize_mask(self, mask: torch.Tensor, tgt_hw: tuple[int, int]) -> torch.Tensor:
         """Upsample the feature-resolution mask to image resolution.
 
         Nearest-neighbour by default, preserving the hard patch edges for the
         caller's CRF post-processing to resolve. There is deliberately no
         in-model CRF: the pipeline's MaskFilterPipeline does that downstream.
+
+        Takes the target's (H, W) rather than the target tensor: the pixels were never
+        needed here, and holding them so this could read ``.shape`` kept a full image
+        per in-flight tile alive in ``_encode_chunk``'s state dict.
         """
-        H, W = tgt_image.shape[-2:]
+        H, W = tgt_hw
         up = upsample_mask(mask, H, W, mode=self.mask_upsample_mode)
         # Resize to original target resolution
         if self.resize_to_orig_size:
