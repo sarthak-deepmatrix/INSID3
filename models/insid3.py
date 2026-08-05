@@ -24,7 +24,7 @@ from ..utils.clustering import (
 )
 from ..utils.data import build_transform, load_image, load_mask
 from ..utils.refinement import upsample_mask
-from ..utils.candidate import (AMP_DTYPES, build_candidate_context, locate_candidates,
+from ..utils.candidate import (build_candidate_context, locate_candidates,
                                locate_candidates_batch, target_grid_hw)
 from ..utils.seeds import aggregate as aggregate_clusters
 
@@ -85,12 +85,12 @@ class INSID3(nn.Module):
         cluster_distance_threshold: float = 0.35,
         purify_min_population: float = 0.05,
         purify_distance_threshold: float = 0.35,
-        amp_candidate: str = "none",
+        amp_candidate: bool = False,
         gmm_backend: str = "torch",
         hybrid_cluster_tbs_smooth: bool = True,
         analyze_scores_min_score: float = 0.25,
         seed_params: SeedParams | None = None,
-        amp_dtype: str = "none",
+        amp_encoder: bool = False,
         cluster_workers: int = 0,
         amp_downstream: bool = False,
         amp_clustering: bool = True,
@@ -116,7 +116,10 @@ class INSID3(nn.Module):
         self._cluster_workers = cluster_workers
         # bf16 autocast for the encoder forward only; features are recast to fp32 so
         # all downstream matching/clustering/SVD math is numerically unchanged.
-        self._amp_dtype = torch.bfloat16 if amp_dtype == "bf16" else None
+        # Every amp_* knob in this package is a plain bool: bf16 is the only reduced
+        # precision any of them selects, so there is one precision story rather than a
+        # per-stage dtype matrix.
+        self._amp_encoder = bool(amp_encoder)
         # Optional bf16 autocast for the POST-encode matmuls (candidate + finalize), the
         # two remaining GPU poles. A speed/accuracy trade-off: it perturbs the candidate
         # score slightly. It does NOT govern clustering, which carries its own explicit
@@ -161,14 +164,10 @@ class INSID3(nn.Module):
         # x -> 1-x. The inversion is gone; do not reintroduce it.
         self.purify_min_population = purify_min_population
         self.purify_distance_threshold = purify_distance_threshold
-        # Autocast dtype for the candidate scorer only ("none" | "fp16" | "bf16").
-        # Deliberately NOT governed by amp_downstream: the candidate selection is a
-        # hard argmax, so this flips discrete decisions. Validated here rather than
-        # at first use so a bad value fails at build time.
-        if amp_candidate not in AMP_DTYPES:
-            raise ValueError(
-                f"amp_candidate must be one of {sorted(AMP_DTYPES)}, got {amp_candidate!r}")
-        self.amp_candidate = amp_candidate
+        # bf16 autocast for the candidate scorer only. Deliberately NOT governed by
+        # amp_downstream: the candidate selection is a hard argmax, so this flips
+        # discrete decisions rather than just rounding them.
+        self.amp_candidate = bool(amp_candidate)
         # Where the candidate GMM runs. "torch" fits the whole chunk on-device;
         # "numpy" is the per-tile host path, which is the reference behaviour. NOT
         # bit-equivalent -- see the backend note at the head of utils/gmm.py.
@@ -333,7 +332,7 @@ class INSID3(nn.Module):
                 shield_lambda=p.shield_lambda, penalty_power=p.penalty_power,
                 hybrid_alpha=p.hybrid_alpha, smooth=self.hybrid_cluster_tbs_smooth,
                 min_score=self.analyze_scores_min_score, C=C,
-                amp_dtype=self.amp_candidate, gmm_backend=self.gmm_backend)
+                amp_bf16=self.amp_candidate, gmm_backend=self.gmm_backend)
         dists, ns, to_cluster = [None] * n_chunk, [0] * n_chunk, []
         for i in range(n_chunk):
             if cand_counts[i] == 0:
@@ -491,8 +490,8 @@ class INSID3(nn.Module):
     def _encode(self, x: torch.Tensor) -> torch.Tensor:
         """Single encoder entry point. Runs get_intermediate_layers under optional
         bf16 autocast and returns fp32 features so downstream math stays fp32."""
-        if self._amp_dtype is not None and x.is_cuda:
-            with torch.autocast("cuda", dtype=self._amp_dtype):
+        if self._amp_encoder and x.is_cuda:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
                 out = self.encoder.get_intermediate_layers(x, n=1, reshape=True)[0]
             return out.float()
         return self.encoder.get_intermediate_layers(x, n=1, reshape=True)[0]
@@ -594,7 +593,7 @@ class INSID3(nn.Module):
             shield_lambda=p.shield_lambda, penalty_power=p.penalty_power,
             hybrid_alpha=p.hybrid_alpha, smooth=self.hybrid_cluster_tbs_smooth,
             min_score=self.analyze_scores_min_score, C=ctx["C"],
-            amp_dtype=self.amp_candidate)
+            amp_bf16=self.amp_candidate)
 
     def _aggregate_with_labels(self, feat_tgt: torch.Tensor, feat_tgt_deb: torch.Tensor,
                                tgt_hw: tuple[int, int], ctx: dict,

@@ -130,13 +130,22 @@ def build_candidate_context(feat_refs_deb: torch.Tensor, ref_masks: torch.Tensor
         support_features, support_mask, bg_t, cluster_distance_threshold)
 
 
-AMP_DTYPES = {"none": None, "fp16": torch.float16, "bf16": torch.bfloat16}
+def _amp_context(amp_bf16: bool, on_cuda: bool):
+    """Autocast context for the candidate scorer: bf16 when asked for, else OFF.
+
+    The disabled context still has to be *entered* when off, not skipped, so it
+    overrides an outer ``_downstream_amp()`` — the candidate path opts out of
+    ``amp_downstream`` deliberately (see :func:`locate_candidates`).
+    """
+    if amp_bf16 and on_cuda:
+        return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+    return torch.autocast(device_type="cuda", enabled=False)
 
 
 def locate_candidates_batch(feat_tgt_deb: torch.Tensor, scoring_ctx: ReferenceScoringContext,
                             *, beta: float, top_k: int, shield_lambda: float,
                             penalty_power: float, hybrid_alpha: float, smooth: bool,
-                            min_score: float, C: int, amp_dtype: str = "none",
+                            min_score: float, C: int, amp_bf16: bool = False,
                             gmm_backend: str = "torch") -> tuple[list, list]:
     """Candidate masks for a whole chunk at once -> (list of (h, w) bool, list of int).
 
@@ -166,23 +175,13 @@ def locate_candidates_batch(feat_tgt_deb: torch.Tensor, scoring_ctx: ReferenceSc
             feat_tgt_deb[i:i + 1], scoring_ctx, beta=beta, top_k=top_k,
             shield_lambda=shield_lambda, penalty_power=penalty_power,
             hybrid_alpha=hybrid_alpha, smooth=smooth, min_score=min_score, C=C,
-            amp_dtype=amp_dtype, return_count=True) for i in range(n)]
+            amp_bf16=amp_bf16, return_count=True) for i in range(n)]
         return [m for m, _ in out], [c for _, c in out]
     if gmm_backend != "torch":
         raise ValueError(f"gmm_backend must be 'torch' or 'numpy', got {gmm_backend!r}")
 
-    try:
-        amp_torch_dtype = AMP_DTYPES[amp_dtype]
-    except KeyError:
-        raise ValueError(
-            f"amp_dtype must be one of {sorted(AMP_DTYPES)}, got {amp_dtype!r}")
-
     query = feat_tgt_deb.permute(0, 2, 3, 1).reshape(-1, C)   # (n*h*w, C), tile-major
-    if amp_torch_dtype is not None and feat_tgt_deb.is_cuda:
-        amp_ctx = torch.autocast(device_type="cuda", dtype=amp_torch_dtype)
-    else:
-        amp_ctx = torch.autocast(device_type="cuda", enabled=False)
-    with amp_ctx:
+    with _amp_context(amp_bf16, feat_tgt_deb.is_cuda):
         scores = hybrid_cluster_tbs_scores(
             query, scoring_ctx, beta=beta, top_k=top_k, shield_lambda=shield_lambda,
             penalty_power=penalty_power, hybrid_alpha=hybrid_alpha)
@@ -201,7 +200,7 @@ def locate_candidates_batch(feat_tgt_deb: torch.Tensor, scoring_ctx: ReferenceSc
 def locate_candidates(feat_tgt_deb: torch.Tensor, scoring_ctx: ReferenceScoringContext,
                       *, beta: float, top_k: int, shield_lambda: float, penalty_power: float,
                       hybrid_alpha: float, smooth: bool, min_score: float,
-                      C: int, amp_dtype: str = "none",
+                      C: int, amp_bf16: bool = False,
                       return_count: bool = False) -> torch.Tensor:
     """Boolean (h, w) candidate mask for one target tile.
 
@@ -210,31 +209,20 @@ def locate_candidates(feat_tgt_deb: torch.Tensor, scoring_ctx: ReferenceScoringC
     across the selection boundary, and the selection here is a hard argmax over GMM
     responsibilities, so a small numeric shift flips a discrete decision.
 
-    ``amp_dtype`` ("fp16" | "bf16") opts into that trade. The matmuls against the
-    background bank are the largest per-tile work on the candidate path and scale
-    with N_bg, so halving their width is the lever when a big reference set makes
-    scoring — not memory — the wall. It moves candidate masks; treat a run with it
-    on as a different configuration, not a faster identical one. fp16 keeps more
-    mantissa than bf16 (10 bits vs 7) and cosine scores live in [-1, 1], nowhere
-    near its range limit, so fp16 is the better choice of the two here.
+    ``amp_bf16`` opts into that trade. The matmuls against the background bank are
+    the largest per-tile work on the candidate path and scale with N_bg, so halving
+    their width is the lever when a big reference set makes scoring — not memory —
+    the wall. It moves candidate masks; treat a run with it on as a different
+    configuration, not a faster identical one.
+
+    bf16 rather than a choice of reduced dtype: every autocast in this package is
+    bf16, so there is one precision story to reason about instead of a per-stage
+    matrix of them, and one boolean per stage to set.
     """
     h, w = target_grid_hw(feat_tgt_deb)
     query = feat_tgt_deb[0].reshape(C, -1).T  # (h*w, C)
 
-    try:
-        amp_torch_dtype = AMP_DTYPES[amp_dtype]
-    except KeyError:
-        raise ValueError(
-            f"amp_dtype must be one of {sorted(AMP_DTYPES)}, got {amp_dtype!r}")
-
-    # Enabled autocast only when asked for AND on CUDA; otherwise the disabled
-    # context still has to be entered, to override an outer _downstream_amp().
-    if amp_torch_dtype is not None and feat_tgt_deb.is_cuda:
-        amp_ctx = torch.autocast(device_type="cuda", dtype=amp_torch_dtype)
-    else:
-        amp_ctx = torch.autocast(device_type="cuda", enabled=False)
-
-    with amp_ctx:
+    with _amp_context(amp_bf16, feat_tgt_deb.is_cuda):
         scores = hybrid_cluster_tbs_scores(
             query, scoring_ctx, beta=beta, top_k=top_k, shield_lambda=shield_lambda,
             penalty_power=penalty_power, hybrid_alpha=hybrid_alpha)

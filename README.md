@@ -123,7 +123,7 @@ widen this policy there.
 ## Reference bundles
 
 A bundle stores the *encoded reference core* — features, masks, prototype — plus
-the encode fingerprint (`model_size`, `image_size`, `svd_comps`, `amp_dtype`),
+the encode fingerprint (`model_size`, `image_size`, `svd_comps`, `amp_encoder`),
 and, since v2, the *derived* context `derive_reference_context` produces: the
 candidate centroids, purification anchors and background bank.
 

@@ -58,7 +58,7 @@ BUNDLE_KIND = "insid3_reference_bundle"
 # old bundle is simply a cache miss.
 BUNDLE_VERSION = 2
 # Keys mirror ai-dino's utils/cache.encode_fingerprint so the two keying schemes agree.
-FINGERPRINT_KEYS = ("model_size", "image_size", "amp_dtype", "svd_comps")
+FINGERPRINT_KEYS = ("model_size", "image_size", "amp_encoder", "svd_comps")
 
 # The knobs the DERIVED block depends on. Deliberately separate from
 # FINGERPRINT_KEYS, and deliberately NOT checked by assert_compatible_with_model:
@@ -166,7 +166,7 @@ def derived_params_from_args(args) -> dict:
     """The derive knobs an encode run was configured with.
 
     Plain attribute access, unlike ``fingerprint_from_args``' tolerance for a missing
-    ``amp_dtype``: a caller that forgets one of these would otherwise bake anchors
+    ``amp_encoder``: a caller that forgets one of these would otherwise bake anchors
     clustered at a *default* threshold into a bundle that claims another, and every
     consumer would trust it. Failing here is the better error.
     """
@@ -344,7 +344,7 @@ def fingerprint_from_args(args) -> dict:
     return {
         "model_size": args.model_size,
         "image_size": int(args.image_size),
-        "amp_dtype": getattr(args, "amp_dtype", "none"),
+        "amp_encoder": bool(getattr(args, "amp_encoder", False)),
         "svd_comps": int(args.svd_comps),
     }
 
@@ -353,7 +353,7 @@ def build_bundle_from_refs(ref_pairs: list, args, out_path) -> dict:
     """Encode (image, mask) reference pairs once and save a portable bundle.
 
     Two groups of parameters shape the result. The encode fingerprint (model_size /
-    image_size / svd_comps / amp_dtype) determines the features themselves and must
+    image_size / svd_comps / amp_encoder) determines the features themselves and must
     match at consume time. ``DERIVED_PARAM_KEYS`` determine the derived context this
     also computes and stores — the reference clustering, which is target-independent
     and so is paid here, once, instead of on every target run. Those four are
@@ -367,7 +367,7 @@ def build_bundle_from_refs(ref_pairs: list, args, out_path) -> dict:
         model_size=args.model_size,
         image_size=int(args.image_size),
         svd_components=int(args.svd_comps),
-        amp_dtype=getattr(args, "amp_dtype", "none"),
+        amp_encoder=bool(getattr(args, "amp_encoder", False)),
         device=args.device,
         normalization=getattr(args, "normalization", "sat"),
         **derive_params,
@@ -403,7 +403,7 @@ def _export_namespace(a: argparse.Namespace) -> argparse.Namespace:
         model_size=a.model_size,
         image_size=a.image_size,
         svd_comps=a.svd_comps,
-        amp_dtype=a.amp_dtype,
+        amp_encoder=a.amp_encoder,
         device=a.device,
         cluster_distance_threshold=a.cluster_distance_threshold,
         purify_distance_threshold=a.purify_distance_threshold,
@@ -456,7 +456,8 @@ def main(argv=None) -> None:
     p_export.add_argument("--model-size", default="large", choices=["small", "base", "large"])
     p_export.add_argument("--image-size", type=int, default=1024)
     p_export.add_argument("--svd-comps", type=int, default=500)
-    p_export.add_argument("--amp-dtype", default="none", choices=["none", "bf16"])
+    p_export.add_argument("--amp-encoder", dest="amp_encoder", action="store_true",
+                          help="bf16 autocast for the encoder forward (default fp32).")
     p_export.add_argument("--device", default="cuda")
     # Shape the derived reference clustering stored in the bundle. Defaults match
     # build_insid3's, so an export that names none of them produces a block a
