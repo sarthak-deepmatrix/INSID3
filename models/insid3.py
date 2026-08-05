@@ -24,7 +24,8 @@ from ..utils.clustering import (
 )
 from ..utils.data import build_transform, load_image, load_mask
 from ..utils.refinement import upsample_mask
-from ..utils.candidate import AMP_DTYPES, build_candidate_context, locate_candidates, target_grid_hw
+from ..utils.candidate import (AMP_DTYPES, build_candidate_context, locate_candidates,
+                               locate_candidates_batch, target_grid_hw)
 from ..utils.seeds import aggregate as aggregate_clusters
 
 logger = logging.getLogger(__name__)
@@ -85,6 +86,7 @@ class INSID3(nn.Module):
         purify_min_population: float = 0.05,
         purify_distance_threshold: float = 0.35,
         amp_candidate: str = "none",
+        gmm_backend: str = "torch",
         hybrid_cluster_tbs_smooth: bool = True,
         analyze_scores_min_score: float = 0.25,
         seed_params: SeedParams | None = None,
@@ -167,6 +169,13 @@ class INSID3(nn.Module):
             raise ValueError(
                 f"amp_candidate must be one of {sorted(AMP_DTYPES)}, got {amp_candidate!r}")
         self.amp_candidate = amp_candidate
+        # Where the candidate GMM runs. "torch" fits the whole chunk on-device;
+        # "numpy" is the per-tile host path, which is the reference behaviour. NOT
+        # bit-equivalent -- see the backend note at the head of utils/gmm.py.
+        if gmm_backend not in ("torch", "numpy"):
+            raise ValueError(
+                f"gmm_backend must be 'torch' or 'numpy', got {gmm_backend!r}")
+        self.gmm_backend = gmm_backend
 
         self.positional_basis = self._build_positional_basis(self.device)
 
@@ -315,11 +324,19 @@ class INSID3(nn.Module):
 
         n_chunk = len(tens)
         del tens, x  # the encoder has consumed them; nothing downstream needs the pixels
+        # One scoring pass + one GMM for the whole chunk, and one host round-trip for
+        # the candidate counts — instead of a score/sync/CPU-GMM/upload cycle per tile.
+        p = self.seed_params
         with self._downstream_amp():
-            cand_masks = [self._candidate_mask(feats_deb[i:i + 1], ctx) for i in range(n_chunk)]
+            cand_masks, cand_counts = locate_candidates_batch(
+                feats_deb, ctx["scoring_ctx"], beta=p.bg_beta, top_k=p.bg_top_k,
+                shield_lambda=p.shield_lambda, penalty_power=p.penalty_power,
+                hybrid_alpha=p.hybrid_alpha, smooth=self.hybrid_cluster_tbs_smooth,
+                min_score=self.analyze_scores_min_score, C=C,
+                amp_dtype=self.amp_candidate, gmm_backend=self.gmm_backend)
         dists, ns, to_cluster = [None] * n_chunk, [0] * n_chunk, []
         for i in range(n_chunk):
-            if cand_masks[i].sum() == 0:
+            if cand_counts[i] == 0:
                 continue  # no candidates → no clustering needed (finalized empty below)
             # Debiased features: partition target clusters on the positionally-debiased
             # space (matches predict_mask / _segment_with_context), not the raw space.
@@ -328,6 +345,7 @@ class INSID3(nn.Module):
             to_cluster.append(i)
         return {"targets": targets, "tgt_hw": tgt_hw, "sizes": sizes,
                 "feats": feats, "feats_deb": feats_deb, "cand_masks": cand_masks,
+                "cand_counts": cand_counts,
                 "dists": dists, "ns": ns, "to_cluster": to_cluster}
 
     def _submit_chunk_clustering(self, state: dict, batch_size: int):
@@ -346,17 +364,21 @@ class INSID3(nn.Module):
         labels_np = dict(zip(state["to_cluster"], handle.result()))  # block on the pool (CPU long pole)
         feats, feats_deb = state["feats"], state["feats_deb"]
         cand_masks, tgt_hw, sizes = state["cand_masks"], state["tgt_hw"], state["sizes"]
+        cand_counts = state["cand_counts"]
         _, _, h, w = feats_deb.shape
         masks = []
         with self._downstream_amp():  # prototypes + aggregation + upsample (GPU)
             for i in range(len(tgt_hw)):
                 self._orig_tgt_size = sizes[i]  # _finalize_mask resizes to the per-target size
-                if cand_masks[i].sum() == 0:
+                if cand_counts[i] == 0:
                     masks.append(self._finalize_mask(cand_masks[i], tgt_hw[i]))
                     continue
                 cluster_labels = torch.from_numpy(labels_np[i]).long().to(self.device).reshape(h, w)
+                # K straight off the host array: labels_np[i] is right here, so
+                # cluster_labels.max().item() would sync to re-read a known value.
                 masks.append(self._aggregate_with_labels(
-                    feats[i:i + 1], feats_deb[i:i + 1], tgt_hw[i], ctx, cand_masks[i], cluster_labels
+                    feats[i:i + 1], feats_deb[i:i + 1], tgt_hw[i], ctx, cand_masks[i],
+                    cluster_labels, K=int(labels_np[i].max()) + 1
                 ))
         return masks
 
@@ -570,7 +592,8 @@ class INSID3(nn.Module):
     def _aggregate_with_labels(self, feat_tgt: torch.Tensor, feat_tgt_deb: torch.Tensor,
                                tgt_hw: tuple[int, int], ctx: dict,
                                candidate_mask: torch.Tensor,
-                               cluster_labels: torch.Tensor) -> torch.Tensor:
+                               cluster_labels: torch.Tensor,
+                               K: int | None = None) -> torch.Tensor:
         """Post-clustering target segmentation: prototypes + seed/aggregate + finalize.
 
         Shared by the single-tile (`_segment_with_context`) and batched (`segment_batch`)
@@ -581,7 +604,10 @@ class INSID3(nn.Module):
         # Target grid, derived from the target's own features -- not ctx["h"]/["w"]
         # (the ANCHOR's dims; see _build_reference_context / target_grid_hw).
         h, w = target_grid_hw(feat_tgt_deb)
-        K = int(cluster_labels.max().item()) + 1
+        # Callers that built cluster_labels from a host array pass K in; deriving it
+        # here costs a GPU sync for a value they already had.
+        if K is None:
+            K = int(cluster_labels.max().item()) + 1
 
         feat_tgt_deb_flat = feat_tgt_deb[0].reshape(C, -1).permute(1, 0)
         cluster_protos = compute_cluster_prototypes(feat_tgt_deb_flat, cluster_labels.view(-1), K)

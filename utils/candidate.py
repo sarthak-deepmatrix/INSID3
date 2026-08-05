@@ -20,7 +20,7 @@ import torch
 import torch.nn.functional as F
 
 from .data import downsample_mask
-from .gmm import analyze_scores
+from .gmm import analyze_scores, analyze_scores_torch
 from .scoring import (
     ReferenceScoringContext,
     build_reference_scoring_context,
@@ -133,10 +133,76 @@ def build_candidate_context(feat_refs_deb: torch.Tensor, ref_masks: torch.Tensor
 AMP_DTYPES = {"none": None, "fp16": torch.float16, "bf16": torch.bfloat16}
 
 
+def locate_candidates_batch(feat_tgt_deb: torch.Tensor, scoring_ctx: ReferenceScoringContext,
+                            *, beta: float, top_k: int, shield_lambda: float,
+                            penalty_power: float, hybrid_alpha: float, smooth: bool,
+                            min_score: float, C: int, amp_dtype: str = "none",
+                            gmm_backend: str = "torch") -> tuple[list, list]:
+    """Candidate masks for a whole chunk at once -> (list of (h, w) bool, list of int).
+
+    The batched twin of :func:`locate_candidates`, and the only caller that makes the
+    torch GMM worth having. Two things are amortized across the chunk:
+
+    * **one scoring pass.** ``hybrid_cluster_tbs_scores`` is row-independent -- every
+      query patch is scored against the same fixed banks -- so stacking n tiles into
+      one (n*h*w, C) query is numerically identical to n separate calls, and turns n
+      skinny matmuls against the background bank into one tall one.
+    * **one GMM.** Per tile the fit is ~1000 launches on arrays too small to fill the
+      GPU; batched it is the same launches for n times the work. Rows never mix (every
+      reduction is over dim=1), so the fit stays per tile.
+
+    ``gmm_backend="numpy"`` falls back to the per-tile host path, which is the
+    reference behaviour -- see the note at the head of ``utils/gmm.py`` for how the
+    two differ.
+
+    The returned counts come from ONE ``.tolist()`` for the chunk rather than a
+    ``mask.sum()`` per tile.
+    """
+    n = feat_tgt_deb.shape[0]
+    h, w = target_grid_hw(feat_tgt_deb)
+
+    if gmm_backend == "numpy":
+        out = [locate_candidates(
+            feat_tgt_deb[i:i + 1], scoring_ctx, beta=beta, top_k=top_k,
+            shield_lambda=shield_lambda, penalty_power=penalty_power,
+            hybrid_alpha=hybrid_alpha, smooth=smooth, min_score=min_score, C=C,
+            amp_dtype=amp_dtype, return_count=True) for i in range(n)]
+        return [m for m, _ in out], [c for _, c in out]
+    if gmm_backend != "torch":
+        raise ValueError(f"gmm_backend must be 'torch' or 'numpy', got {gmm_backend!r}")
+
+    try:
+        amp_torch_dtype = AMP_DTYPES[amp_dtype]
+    except KeyError:
+        raise ValueError(
+            f"amp_dtype must be one of {sorted(AMP_DTYPES)}, got {amp_dtype!r}")
+
+    query = feat_tgt_deb.permute(0, 2, 3, 1).reshape(-1, C)   # (n*h*w, C), tile-major
+    if amp_torch_dtype is not None and feat_tgt_deb.is_cuda:
+        amp_ctx = torch.autocast(device_type="cuda", dtype=amp_torch_dtype)
+    else:
+        amp_ctx = torch.autocast(device_type="cuda", enabled=False)
+    with amp_ctx:
+        scores = hybrid_cluster_tbs_scores(
+            query, scoring_ctx, beta=beta, top_k=top_k, shield_lambda=shield_lambda,
+            penalty_power=penalty_power, hybrid_alpha=hybrid_alpha)
+
+    selected = analyze_scores_torch(
+        scores.detach().reshape(n, h * w), spatial_shape=(h, w),
+        smooth=smooth, min_score=min_score)
+    if selected is None:  # too few points to fit — no candidates anywhere
+        selected = torch.zeros((n, h * w), dtype=torch.bool, device=feat_tgt_deb.device)
+
+    counts = selected.sum(dim=1).tolist()   # the chunk's ONLY host round-trip
+    masks = [selected[i].reshape(h, w) for i in range(n)]
+    return masks, [int(c) for c in counts]
+
+
 def locate_candidates(feat_tgt_deb: torch.Tensor, scoring_ctx: ReferenceScoringContext,
                       *, beta: float, top_k: int, shield_lambda: float, penalty_power: float,
                       hybrid_alpha: float, smooth: bool, min_score: float,
-                      C: int, amp_dtype: str = "none") -> torch.Tensor:
+                      C: int, amp_dtype: str = "none",
+                      return_count: bool = False) -> torch.Tensor:
     """Boolean (h, w) candidate mask for one target tile.
 
     By default the scores run in **fp32 with autocast explicitly disabled** even
@@ -180,4 +246,9 @@ def locate_candidates(feat_tgt_deb: torch.Tensor, scoring_ctx: ReferenceScoringC
     # min_score floor are what gate the final selection.
     analysis = analyze_scores(s, spatial_shape=(h, w), smooth=smooth, min_score=min_score)
     selected = analysis["selected"] if analysis is not None else np.zeros(h * w, dtype=bool)
-    return torch.as_tensor(selected.reshape(h, w), dtype=torch.bool, device=feat_tgt_deb.device)
+    mask = torch.as_tensor(selected.reshape(h, w), dtype=torch.bool, device=feat_tgt_deb.device)
+    # ``selected`` is a host array, so its population count is already known here. Returning
+    # it lets the caller branch on "no candidates" without a ``mask.sum()`` round-trip back
+    # off the GPU for a fact the CPU computed moments ago. Opt-in so the single-return
+    # signature every existing caller uses is untouched.
+    return (mask, int(selected.sum())) if return_count else mask

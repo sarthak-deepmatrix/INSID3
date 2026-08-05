@@ -194,6 +194,159 @@ def analyze_scores(s: np.ndarray, ks: tuple[int, ...] = (2, 3, 4),
     }
 
 
+# ── Torch backend: the same fit, batched and on-device ─────────────────────
+#
+# WHY: the numpy path above is reached once per target tile from
+# ``locate_candidates``, and it is a HOST computation on GPU-resident scores. Every
+# call is therefore a blocking D2H plus a few ms of CPU EM with the GPU idle — a
+# bubble per tile, inside the very phase ``segment_stream`` is trying to run ahead
+# with.
+#
+# WHY BATCHED: porting per-tile would not have helped. 100 EM iterations over 4096
+# points is ~1000 kernel launches on arrays far too small to fill an SM, so a
+# single-tile GPU fit is launch-latency-bound and roughly a wash with numpy. Fitting
+# the whole chunk as (B, N) costs the SAME launches for B times the work, which is
+# where the win actually comes from.
+#
+# NOT BIT-IDENTICAL TO THE NUMPY PATH. Two deliberate differences:
+#   - EM runs a fixed MAX_ITER with no early break. Testing the TOL convergence
+#     criterion per row would need a sync per iteration, defeating the point. Extra
+#     iterations past convergence are near-no-ops (the parameters sit at a fixed
+#     point), so the fits agree to well within TOL -- but "well within TOL" is not
+#     "equal", and BIC selection between adjacent k is a discrete decision that a
+#     tiny difference can flip.
+#   - non-finite scores are down-weighted to zero rather than removed, so N (and
+#     hence the BIC log-n term) counts them; the numpy path drops them first.
+# Both are why ``gmm_backend`` exists: set it to "numpy" to get the old path back.
+
+def _median_filter_3x3_t(img: "torch.Tensor") -> "torch.Tensor":
+    """(B, H, W) -> (B, H, W). Mirror of :func:`_median_filter_3x3`.
+
+    9 is odd, so torch's median (lower of the two middles on even counts) and
+    numpy's (their mean) agree exactly here.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    H, W = img.shape[-2:]
+    padded = F.pad(img.unsqueeze(1), (1, 1, 1, 1), mode="replicate")[:, 0]
+    stack = torch.stack([padded[:, dy:dy + H, dx:dx + W]
+                         for dy in range(3) for dx in range(3)], dim=0)
+    return stack.median(dim=0).values
+
+
+def _fit_gmm_1d_t(s: "torch.Tensor", k: int, w: "torch.Tensor") -> dict:
+    """Batched k-component EM. ``s``/``w`` are (B, N); returns (B, k) params + (B,) bic.
+
+    ``w`` is a 0/1 weight that zeroes non-finite points out of every reduction --
+    the shape-preserving stand-in for the numpy path's ``s[np.isfinite(s)]``.
+    """
+    import torch
+
+    B, N = s.shape
+    dt, dev = s.dtype, s.device
+    n_eff = w.sum(dim=1).clamp_min(1.0)                                   # (B,)
+
+    qs = torch.linspace(Q_LO, Q_HI, k, dtype=dt, device=dev)
+    mu = torch.quantile(s, qs, dim=1).transpose(0, 1).contiguous()        # (B, k)
+    mu = mu + 1e-6 * torch.arange(k, dtype=dt, device=dev)                # break ties
+    # unbiased=False: numpy's var is ddof=0, torch's default is ddof=1.
+    var = (s.var(dim=1, unbiased=False) / k).clamp_min(VAR_MIN)[:, None].repeat(1, k)
+    pi = torch.full((B, k), 1.0 / k, dtype=dt, device=dev)
+
+    two_pi = torch.tensor(2.0 * np.pi, dtype=dt, device=dev)
+    ll = torch.zeros(B, dtype=dt, device=dev)
+    for _ in range(MAX_ITER):
+        # E-step (log-sum-exp stabilized), identical algebra to fit_gmm_1d.
+        d = s[:, :, None] - mu[:, None, :]                                # (B, N, k)
+        log_norm = -0.5 * (torch.log(two_pi * var)[:, None, :] + d * d / var[:, None, :])
+        log_r = torch.log(pi)[:, None, :] + log_norm
+        m = log_r.max(dim=2, keepdim=True).values
+        r = torch.exp(log_r - m)
+        rsum = r.sum(dim=2, keepdim=True)
+        r = r / rsum
+        ll = ((m.squeeze(2) + torch.log(rsum.squeeze(2))) * w).sum(dim=1)  # (B,)
+
+        # M-step, with non-finite points carrying zero weight.
+        rw = r * w[:, :, None]
+        Nk = rw.sum(dim=1)                                                # (B, k)
+        pi = (Nk / Nk.sum(dim=1, keepdim=True)).clamp(PI_MIN, 1 - PI_MIN)
+        pi = pi / pi.sum(dim=1, keepdim=True)
+        mu = (rw * s[:, :, None]).sum(dim=1) / Nk.clamp_min(1e-12)
+        var = ((rw * (s[:, :, None] - mu[:, None, :]) ** 2).sum(dim=1)
+               / Nk.clamp_min(1e-12)).clamp_min(VAR_MIN)
+
+    bic = -2 * ll + (3 * k - 1) * torch.log(n_eff)
+    order = mu.argsort(dim=1)                                             # ascending mean
+    return {"mu": mu.gather(1, order), "var": var.gather(1, order),
+            "pi": pi.gather(1, order), "bic": bic, "k": k}
+
+
+def _responsibilities_t(s: "torch.Tensor", mu: "torch.Tensor", var: "torch.Tensor",
+                        pi: "torch.Tensor") -> "torch.Tensor":
+    """(B, N) + (B, k) params -> (B, N, k) posteriors. Mirror of _responsibilities."""
+    import torch
+
+    two_pi = torch.tensor(2.0 * np.pi, dtype=s.dtype, device=s.device)
+    d = s[:, :, None] - mu[:, None, :]
+    log_norm = -0.5 * (torch.log(two_pi * var)[:, None, :] + d * d / var[:, None, :])
+    log_r = torch.log(pi)[:, None, :] + log_norm
+    r = torch.exp(log_r - log_r.max(dim=2, keepdim=True).values)
+    return r / r.sum(dim=2, keepdim=True)
+
+
+def analyze_scores_torch(s: "torch.Tensor", ks: tuple[int, ...] = (2, 3, 4),
+                         min_score: float = 0.25,
+                         spatial_shape: tuple[int, int] | None = None,
+                         smooth: bool = True) -> "torch.Tensor | None":
+    """Batched on-device :func:`analyze_scores`. ``s`` is (B, N) -> (B, N) bool.
+
+    Returns ONLY the selection mask, which is all ``locate_candidates`` consumes.
+    The numpy version's diagnostic keys (mu/var/pi/bayes_crossing/hard_labels) are
+    deliberately not computed: every one of them is either unused on this path or
+    would force the host round-trip this exists to remove.
+
+    Selecting the BIC-best k without a sync: compute the selection for each k, stack,
+    and gather per row by ``argmin(bic)``. That is (len(ks), B, N) bools -- ~98 KB at
+    the defaults -- and avoids the ragged-padding problem that picking the winning
+    *fit* first would create, since each k has a different component count.
+
+    Returns None when the batch is too small to fit, matching the numpy contract.
+    """
+    import torch
+
+    if s.dim() == 1:
+        s = s[None, :]
+    B, N = s.shape
+    if N < 4 * max(ks):
+        return None
+
+    s = s.to(torch.float64)
+    if spatial_shape is not None and smooth:
+        H, W = spatial_shape
+        if H * W != N:
+            raise ValueError(
+                f"spatial_shape {spatial_shape} (H*W={H * W}) doesn't match s.shape[-1]={N}")
+        s = _median_filter_3x3_t(s.reshape(B, H, W)).reshape(B, N)
+
+    finite = torch.isfinite(s)
+    # Replace non-finite with the row median so the quantile/variance init stays sane,
+    # then carry `finite` as the weight so they contribute nothing to the fit itself.
+    s = torch.where(finite, s, s.nan_to_num(0.0).median(dim=1, keepdim=True).values)
+    w = finite.to(s.dtype)
+
+    sels, bics = [], []
+    for k in ks:
+        fit = _fit_gmm_1d_t(s, k, w)
+        resp = _responsibilities_t(s, fit["mu"], fit["var"], fit["pi"])
+        # mu sorted ascending -> the highest-mean component is index k-1.
+        sels.append((resp.argmax(dim=2) == (k - 1)) & (s >= min_score))
+        bics.append(fit["bic"])
+
+    best = torch.stack(bics, dim=1).argmin(dim=1)                         # (B,)
+    return torch.stack(sels, dim=0)[best, torch.arange(B, device=s.device)]
+
+
 # Presence gate + calibration for the seed threshold. The offset was determined
 # by leave-one-out calibration against real annotator logs.
 GMM_CAL_PRESENCE_PROM = 0.05
