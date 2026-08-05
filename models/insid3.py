@@ -385,9 +385,10 @@ class INSID3(nn.Module):
     def encode_reference_core(self) -> dict:
         """Encode the already-set references into the portable core context.
 
-        This is what a reference bundle serializes. Call
+        The encoder half of the reference side. Call
         :meth:`derive_reference_context` on the result (or use
-        :meth:`build_reference_context`) before segmenting.
+        :meth:`build_reference_context`, which does both) before segmenting —
+        segmentation reads keys only the derive step adds.
         """
         if self._ref_images is None or self._ref_masks is None:
             raise RuntimeError('encode_reference_core() requires reference image(s) and mask(s).')
@@ -515,11 +516,10 @@ class INSID3(nn.Module):
     def _build_reference_context(self, ref_images: torch.Tensor, ref_masks: torch.Tensor) -> dict:
         """Encode references once into the portable core context.
 
-        Holds only what a reference bundle serializes: the debiased reference
-        features, the masks, and the averaged foreground prototype. Everything
-        *derived* from those is added by :meth:`derive_reference_context`, which
-        must be called before segmenting — see its docstring for why the split
-        exists.
+        Holds the encoder's output alone: the debiased reference features, the
+        masks, and the averaged foreground prototype. Everything *derived* from
+        those is added by :meth:`derive_reference_context`, which must be called
+        before segmenting — see its docstring for why the split exists.
         """
         feat_refs = F.normalize(self._extract_features_2d(ref_images), p=2, dim=1)  # (S, C, ha, wa)
         feat_refs_deb = self._debias_2d(feat_refs)
@@ -541,14 +541,21 @@ class INSID3(nn.Module):
     def derive_reference_context(self, ctx: dict) -> dict:
         """Add the target-independent derived quantities to a core context, in place.
 
-        Split out from :meth:`_build_reference_context` because a reference bundle
-        serializes only the encoded core — and deliberately so. Everything added
-        here depends on knobs the *target* run chooses
-        (``cluster_distance_threshold``, ``purify_*``), so baking it into the
-        bundle would silently pin those to whatever the encode run used. Rebuilding
-        is also cheap next to the encoder forward the bundle actually saves.
+        Split out from :meth:`_build_reference_context` because the two halves have
+        different dependencies: that one needs the encoder, this one needs
+        ``cluster_distance_threshold`` / ``purify_*`` / ``amp_clustering``. Nothing
+        here looks at a target, so it is computed once per reference set however many
+        targets follow — and it is expensive, being two agglomerative clusterings on
+        the CPU (``compute_purified_reference``'s is uncapped).
 
-        Callers that load a bundle must call this before segmenting.
+        Which is why ``INSID3.reference_bundle`` now *serializes* the result, keyed by
+        those four knobs, so the encode run pays it instead of every consumer. This
+        method remains the single source of truth: a bundle whose knobs match is
+        reused verbatim, and any mismatch falls back to calling this. See
+        ``reference_bundle.restore_derived``.
+
+        Callers that load a bundle must call this before segmenting, unless
+        ``restore_derived`` already populated the same keys.
         """
         feat_refs_deb, ref_masks = ctx["feat_refs_deb"], ctx["ref_masks"]
         # The reference side is fixed across every target, so the scoring context

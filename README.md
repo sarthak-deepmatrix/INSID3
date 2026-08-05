@@ -122,11 +122,25 @@ widen this policy there.
 
 ## Reference bundles
 
-A bundle stores the *encoded reference core* only — features, masks, prototype —
-plus the encode fingerprint (`model_size`, `image_size`, `svd_comps`,
-`amp_dtype`). Everything derived from it depends on the scoring knobs the
-*target* run chooses, so consumers call `model.derive_reference_context(ctx)`
-after loading rather than inheriting whatever the encode run used.
+A bundle stores the *encoded reference core* — features, masks, prototype — plus
+the encode fingerprint (`model_size`, `image_size`, `svd_comps`, `amp_dtype`),
+and, since v2, the *derived* context `derive_reference_context` produces: the
+candidate centroids, purification anchors and background bank.
+
+Carrying the derived half is what keeps the reference clustering a one-time cost.
+It depends on nothing about the target, but it is the priciest CPU work in the
+reference path — two agglomerative clusterings, one of them uncapped — and every
+consumer used to redo it. It does depend on four knobs a target run may change
+(`cluster_distance_threshold`, `purify_distance_threshold`,
+`purify_min_population`, `amp_clustering`), so the bundle records them under
+`DERIVED_PARAM_KEYS`. Consumers call `restore_derived(ctx, model)`: `True` means
+the block was reused, `False` is a cache miss (a v1 bundle, or different knobs)
+and the caller falls back to `model.derive_reference_context(ctx)`. Since that is
+the same function that built the block, the two paths cannot disagree.
+
+`merge_bundles` drops the block — each input's clustering describes its own
+support set, not the concatenation — so a merged bundle re-derives once on first
+use.
 
 ## Why it works
 

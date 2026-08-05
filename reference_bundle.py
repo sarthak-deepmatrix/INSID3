@@ -1,21 +1,39 @@
 """Portable INSID3 reference bundles: export / merge / inspect.
 
-A *reference bundle* is a self-describing, relocatable snapshot of the encoded
-reference side of an INSID3 episode — the same payload ``encode_reference_core``
-produces (``feat_refs_deb`` / ``ref_masks`` / ``ref_prototype``), wrapped with the
-encode ``fingerprint`` that produced it and a ``provenance`` trail. A bundle can be
-copied between machines and runs, and is always validated against the encoder
-before use: the fingerprint is mandatory, so an unverifiable bundle is rejected at
-load rather than silently trusted.
+A *reference bundle* is a self-describing, relocatable snapshot of the reference
+side of an INSID3 episode: the encoded core ``encode_reference_core`` produces
+(``feat_refs_deb`` / ``ref_masks`` / ``ref_prototype``), plus the *derived* context
+``derive_reference_context`` adds (the clustered anchors and the background bank),
+wrapped with the encode ``fingerprint`` that produced it and a ``provenance`` trail.
+A bundle can be copied between machines and runs, and is always validated against
+the encoder before use: the fingerprint is mandatory, so an unverifiable bundle is
+rejected at load rather than silently trusted.
 
-Two operations matter:
+**Why the derived context is in here.** Everything ``derive_reference_context``
+computes depends only on the references, never on the target — but it is the most
+expensive CPU work in the reference path (two agglomerative clusterings, one of them
+uncapped), and the target side used to redo it on every run, i.e. once per
+target×class. Carrying it means the encode pays it once. It cannot simply be baked
+in unconditionally, though, because it also depends on four knobs a target run is
+free to change; so the bundle records the knobs it used
+(``DERIVED_PARAM_KEYS``) and the consumer reuses the block only when they match:
+
+* :func:`pack_derived` flattens the derived context for serialization,
+* :func:`restore_derived` rebuilds it and reports whether it was usable.
+
+A ``False`` from ``restore_derived`` (a v1 bundle, or different knobs) is a cache
+miss, not an error — the caller falls back to ``model.derive_reference_context``,
+which is the same code that produced the block, so hit and miss cannot diverge.
+
+Three operations matter:
 
 * **export** — encode a set of (image, mask) reference pairs once and save a bundle.
 * **merge** — concatenate the *full per-patch* features of several bundles along the
   reference axis and recompute the prototype. This is exact: the merged bundle is
   identical to having passed all references in one ``segment()`` call, because the
   scoring path reads the full ``feat_refs_deb``, not just the prototype. Merge needs
-  no GPU/encoder.
+  no GPU/encoder, and therefore drops the derived block (see :func:`merge_bundles`).
+* **info** — print a bundle's header, shapes and provenance.
 
 CLI (run from the INSID3/ directory, like the other scripts)::
 
@@ -35,20 +53,37 @@ import torch
 logger = logging.getLogger(__name__)
 
 BUNDLE_KIND = "insid3_reference_bundle"
-BUNDLE_VERSION = 1
+# v2 adds the optional ctx["derived"] block (see pack_derived). v1 bundles still
+# load: restore_derived keys off the block's presence, not the version number, so an
+# old bundle is simply a cache miss.
+BUNDLE_VERSION = 2
 # Keys mirror ai-dino's utils/cache.encode_fingerprint so the two keying schemes agree.
 FINGERPRINT_KEYS = ("model_size", "image_size", "amp_dtype", "svd_comps")
+
+# The knobs the DERIVED block depends on. Deliberately separate from
+# FINGERPRINT_KEYS, and deliberately NOT checked by assert_compatible_with_model:
+# a fingerprint mismatch means the features themselves are wrong and is fatal,
+# whereas these only decide whether the cached clustering is reusable. Mismatch is
+# a cache miss that re-derives, never an error.
+#
+# amp_clustering earns its place despite not being a threshold: it is a
+# PROCESS-WIDE switch (utils/clustering.set_cluster_matmul_dtype) that moves cluster
+# labels discretely, so a block clustered in bf16 is not the block an fp32 run would
+# have built.
+DERIVED_PARAM_KEYS = ("cluster_distance_threshold", "purify_distance_threshold",
+                      "purify_min_population", "amp_clustering")
 
 
 @dataclass
 class Bundle:
     """An in-memory reference bundle.
 
-    ``ctx`` is the encoded reference core. ``fingerprint`` records the encode
-    parameters and is always present — a bundle without one cannot be verified
-    against the model that consumes it, so it is rejected at load rather than
-    passed through unchecked. ``provenance`` records where the references came
-    from, concatenated across merges.
+    ``ctx`` is the encoded reference core, optionally carrying the derived
+    ``"derived"`` block (v2+). ``fingerprint`` records the encode parameters and is
+    always present — a bundle without one cannot be verified against the model that
+    consumes it, so it is rejected at load rather than passed through unchecked.
+    ``provenance`` records where the references came from, concatenated across
+    merges.
     """
     ctx: dict
     fingerprint: dict
@@ -105,6 +140,127 @@ def load_bundle(path, map_location="cpu") -> Bundle:
     )
 
 
+# ──────── derived context (the cached reference clustering) ────────
+
+def _normalize_derived_params(params: dict) -> dict:
+    """Canonical form of the derive knobs, so equality is exact and JSON-stable.
+
+    Casting matters: a config may hand over ``0`` where the default is ``0.0``, or a
+    numpy scalar out of a tuned sweep. Comparing normalized dicts keeps the cache
+    from missing on a spelling of the same number.
+    """
+    return {
+        "cluster_distance_threshold": float(params["cluster_distance_threshold"]),
+        "purify_distance_threshold": float(params["purify_distance_threshold"]),
+        "purify_min_population": float(params["purify_min_population"]),
+        "amp_clustering": bool(params["amp_clustering"]),
+    }
+
+
+def derived_params_from_model(model) -> dict:
+    """The derive knobs a built model will actually use (set in ``INSID3.__init__``)."""
+    return _normalize_derived_params({k: getattr(model, k) for k in DERIVED_PARAM_KEYS})
+
+
+def derived_params_from_args(args) -> dict:
+    """The derive knobs an encode run was configured with.
+
+    Plain attribute access, unlike ``fingerprint_from_args``' tolerance for a missing
+    ``amp_dtype``: a caller that forgets one of these would otherwise bake anchors
+    clustered at a *default* threshold into a bundle that claims another, and every
+    consumer would trust it. Failing here is the better error.
+    """
+    return _normalize_derived_params({k: getattr(args, k) for k in DERIVED_PARAM_KEYS})
+
+
+def pack_derived(ctx: dict, params: dict) -> None:
+    """Flatten a derived reference context into ``ctx["derived"]``, in place.
+
+    Stores plain tensors rather than the ``ReferenceScoringContext`` dataclass on
+    purpose. Two reasons, both practical:
+
+    1. ``_to_cpu`` here and ``_to_device`` on the consuming side recurse only
+       tensors/dict/list/tuple. A dataclass would sail through both **unmoved** —
+       saved still pinned to CUDA, or loaded and left on the CPU while the rest of
+       the context moved to the GPU.
+    2. Pickling the dataclass would tie the on-disk bundle to that class's import
+       path, so moving or renaming it would break every existing bundle.
+
+    ``seed_bg_bank`` is dropped rather than stored: it is an *alias* of
+    ``scoring_ctx.bg_bank`` (see ``INSID3.derive_reference_context``), and ``_to_cpu``
+    does not preserve aliasing, so keeping both keys would write — and later load —
+    two full copies of a bank that is nearly the size of the reference features
+    themselves. ``restore_derived`` re-establishes the alias.
+    """
+    scoring_ctx = ctx.pop("scoring_ctx")
+    ctx.pop("seed_bg_bank", None)  # alias of scoring_ctx.bg_bank; stored once below
+    ctx["derived"] = {
+        "params": _normalize_derived_params(params),
+        "centroids": scoring_ctx.centroids,
+        "ref_mean": scoring_ctx.ref_mean,
+        "bg_bank": scoring_ctx.bg_bank,
+        "shield_per_bg": scoring_ctx.shield_per_bg,
+        "valid_centroids": ctx.pop("valid_centroids"),
+        "global_mean": ctx.pop("global_mean"),
+    }
+
+
+def restore_derived(ctx: dict, model) -> bool:
+    """Rebuild the derived reference context from a bundle. True when it was reused.
+
+    Returns ``False`` — a cache miss, not an error — when the bundle predates the
+    derived block (v1), when it is malformed, or when it was clustered with different
+    knobs than *this* run configured. The caller then falls back to
+    ``model.derive_reference_context(ctx)``, which is the very code that produced the
+    block, so a hit and a miss cannot produce different segmentations.
+
+    The block is popped either way. On a miss that matters: leaving it in ``ctx``
+    would keep a stale ``bg_bank`` — nearly a second copy of the reference features —
+    resident on the GPU for the whole target run, next to the one the re-derive
+    builds.
+    """
+    derived = ctx.pop("derived", None)
+    if not derived:
+        return False
+
+    want = derived_params_from_model(model)
+    try:
+        have = _normalize_derived_params(derived["params"])
+    except (KeyError, TypeError, ValueError):
+        logger.warning("Reference bundle's derived block has unreadable params — re-deriving.")
+        return False
+    if have != want:
+        differing = {k: (have[k], want[k]) for k in want if have[k] != want[k]}
+        logger.info("Derived reference context was built with different knobs %s — re-deriving.",
+                    {k: f"bundle={b} run={r}" for k, (b, r) in differing.items()})
+        return False
+
+    from .utils.scoring import ReferenceScoringContext
+
+    # Guarded like the params read above: a block missing a tensor is a bundle written
+    # by some other tool, and re-deriving is strictly better than dying on a KeyError
+    # when the inputs to rebuild it are right here in ctx.
+    try:
+        bg_bank = derived["bg_bank"]
+        scoring_ctx = ReferenceScoringContext(
+            centroids=derived["centroids"],
+            ref_mean=derived["ref_mean"],
+            bg_bank=bg_bank,
+            shield_per_bg=derived["shield_per_bg"],
+        )
+        valid_centroids, global_mean = derived["valid_centroids"], derived["global_mean"]
+    except (KeyError, TypeError):
+        logger.warning("Reference bundle's derived block is incomplete — re-deriving.")
+        return False
+
+    ctx["scoring_ctx"] = scoring_ctx
+    ctx["valid_centroids"] = valid_centroids
+    ctx["global_mean"] = global_mean
+    # Re-establish the alias pack_derived collapsed — one bank, two readers.
+    ctx["seed_bg_bank"] = bg_bank
+    return True
+
+
 # ──────── compatibility ────────
 
 def _check_mergeable(bundles: list[Bundle]) -> None:
@@ -146,7 +302,15 @@ def assert_compatible_with_model(bundle: Bundle, model) -> None:
 # ──────── merge ────────
 
 def merge_bundles(in_paths: list, out_path) -> dict:
-    """Merge reference bundles by concatenating per-patch features and recomputing the prototype."""
+    """Merge reference bundles by concatenating per-patch features and recomputing the prototype.
+
+    The merged bundle carries **no derived block**. Every input's clustering was run
+    over its own support set, so none of them describes the concatenation — reusing
+    one would score the merged references against another bundle's anchors. Merge
+    deliberately stays encoder-free and GPU-free, so it does not re-derive either;
+    the first target run to consume the merged bundle re-derives once, exactly as it
+    did before this block existed.
+    """
     if len(in_paths) < 2:
         raise ValueError("merge needs at least two input bundles")
     bundles = [load_bundle(p) for p in in_paths]
@@ -165,6 +329,10 @@ def merge_bundles(in_paths: list, out_path) -> dict:
 
     fingerprint = bundles[0].fingerprint  # _check_mergeable proved these all agree
     provenance = [entry for b in bundles for entry in (b.provenance or [])]
+    if any("derived" in b.ctx for b in bundles):
+        logger.info(
+            "Dropping the inputs' derived reference context — it describes each bundle's "
+            "own support set, not the merge. The first target run will re-derive it.")
     save_bundle(out_path, ctx, fingerprint, provenance)
     return ctx
 
@@ -184,13 +352,17 @@ def fingerprint_from_args(args) -> dict:
 def build_bundle_from_refs(ref_pairs: list, args, out_path) -> dict:
     """Encode (image, mask) reference pairs once and save a portable bundle.
 
-    Only the encode-fingerprint parameters (model_size / image_size / svd_comps /
-    amp_dtype) affect what is saved — a bundle holds the encoded reference core,
-    not anything derived from the scoring knobs. See
-    ``INSID3.models.insid3.INSID3.derive_reference_context``.
+    Two groups of parameters shape the result. The encode fingerprint (model_size /
+    image_size / svd_comps / amp_dtype) determines the features themselves and must
+    match at consume time. ``DERIVED_PARAM_KEYS`` determine the derived context this
+    also computes and stores — the reference clustering, which is target-independent
+    and so is paid here, once, instead of on every target run. Those four are
+    recorded alongside it so a target run configured differently can tell it must
+    re-derive; see :func:`restore_derived`.
     """
     from .models import build_insid3
 
+    derive_params = derived_params_from_args(args)
     model = build_insid3(
         model_size=args.model_size,
         image_size=int(args.image_size),
@@ -198,12 +370,21 @@ def build_bundle_from_refs(ref_pairs: list, args, out_path) -> dict:
         amp_dtype=getattr(args, "amp_dtype", "none"),
         device=args.device,
         normalization=getattr(args, "normalization", "sat"),
+        **derive_params,
     )
     model.to(args.device).eval()
     model.reset_state()
     for img_path, mask_path in ref_pairs:
         model.set_reference(img_path, mask_path)
+    # The full reference side: encode, then the clustering that used to be redone by
+    # every consumer. Deliberately the two calls rather than build_reference_context,
+    # so reset_state can drop the reference IMAGES (S x 3 x image_size^2) before the
+    # derive allocates the background bank — the encode's peak and the derive's peak
+    # no longer have to fit on the device at once.
     ctx = model.encode_reference_core()
+    model.reset_state()
+    ctx = model.derive_reference_context(ctx)
+    pack_derived(ctx, derive_params)
 
     provenance = [
         {"source": f"{img}|{mask}", "n_refs": 1, "ref_key": None}
@@ -216,14 +397,18 @@ def build_bundle_from_refs(ref_pairs: list, args, out_path) -> dict:
 # ──────── CLI ────────
 
 def _export_namespace(a: argparse.Namespace) -> argparse.Namespace:
-    """The subset of args ``build_bundle_from_refs`` reads — the encode-fingerprint
-    parameters. Nothing about the scoring path affects an exported bundle."""
+    """The subset of args ``build_bundle_from_refs`` reads: the encode-fingerprint
+    parameters plus the knobs that shape the derived reference clustering it stores."""
     return argparse.Namespace(
         model_size=a.model_size,
         image_size=a.image_size,
         svd_comps=a.svd_comps,
         amp_dtype=a.amp_dtype,
         device=a.device,
+        cluster_distance_threshold=a.cluster_distance_threshold,
+        purify_distance_threshold=a.purify_distance_threshold,
+        purify_min_population=a.purify_min_population,
+        amp_clustering=a.amp_clustering,
     )
 
 
@@ -239,6 +424,15 @@ def _print_info(path) -> None:
     print(f"feat_refs_deb: {tuple(feat.shape)} {feat.dtype}")
     print(f"ref_masks:     {tuple(c['ref_masks'].shape)} {c['ref_masks'].dtype}")
     print(f"ref_prototype: {tuple(c['ref_prototype'].shape)}")
+    derived = c.get("derived")
+    if not derived:
+        print("derived:     none — a consumer will re-derive the reference clustering")
+    else:
+        print(f"derived params: {derived.get('params')}")
+        for k in ("centroids", "valid_centroids", "bg_bank", "shield_per_bg",
+                  "ref_mean", "global_mean"):
+            t = derived.get(k)
+            print(f"  {k}: {tuple(t.shape) if t is not None else '-'}")
     print(f"provenance ({len(b.provenance)}):")
     for entry in b.provenance:
         print(f"  - {entry}")
@@ -264,6 +458,15 @@ def main(argv=None) -> None:
     p_export.add_argument("--svd-comps", type=int, default=500)
     p_export.add_argument("--amp-dtype", default="none", choices=["none", "bf16"])
     p_export.add_argument("--device", default="cuda")
+    # Shape the derived reference clustering stored in the bundle. Defaults match
+    # build_insid3's, so an export that names none of them produces a block a
+    # default-configured target run reuses.
+    p_export.add_argument("--cluster-distance-threshold", type=float, default=0.35)
+    p_export.add_argument("--purify-distance-threshold", type=float, default=0.35)
+    p_export.add_argument("--purify-min-population", type=float, default=0.05)
+    p_export.add_argument("--no-amp-clustering", dest="amp_clustering",
+                          action="store_false", default=True,
+                          help="Cluster in fp32 instead of bf16 (see utils/clustering.py).")
 
     p_info = sub.add_parser("info", help="Print a bundle's header, shapes, and provenance.")
     p_info.add_argument("bundle", help="Bundle path.")
