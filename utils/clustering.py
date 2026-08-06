@@ -333,11 +333,20 @@ def compute_ref_prototype(feat_refs_deb: torch.Tensor, ref_masks: torch.Tensor) 
     ).unsqueeze(1)
 
 
+# Host-memory budget for the level-1 condensed distance arrays held in flight in
+# compute_purified_reference. Each is n_s*(n_s-1)/2 fp32 — 33.5 MiB at the n_s = 4096
+# ceiling — and submit_linkage pickles it to a worker, so the batch is resident twice
+# over. 512 MiB keeps a wide pool fed without letting a 100-reference set queue GiBs of
+# condensed arrays at once. Purely a memory/throughput dial: it changes no result.
+_PURIFY_LINKAGE_BUDGET_BYTES = 512 << 20
+
+
 def compute_purified_reference(
     feat_refs_deb: torch.Tensor,
     ref_masks: torch.Tensor,
     purify_min_population: float,
     purify_distance_threshold: float,
+    workers: int = 1,
 ) -> dict:
     """Phase 1: Semantic Mask Purification & multi-anchor centroid extraction.
 
@@ -361,12 +370,51 @@ def compute_purified_reference(
       - ``ref_flat``: (N_ref, C) L2-normalized features of every reference patch,
         for the spatial-trap nearest-neighbor search over the whole image Omega.
 
+    **The clustering is two-level, per reference then across references.** Pooling
+    every reference's foreground into one agglomerative clustering made this the
+    only unbounded step in the package: average-linkage is O(N^2) in time and
+    memory over ``N = sum_s n_s``, so a dense (N, N) matrix (~5*N^2 bytes peak, see
+    :func:`cosine_distance_cpu`) exhausted a 24 GB GPU around N ~= 70k and capped the
+    usable reference set at roughly 5-10 tiles. Clustering is decomposable here, so:
+
+      - **Level 1** clusters each reference's foreground on its own. Each reference is
+        an ``h x w`` patch grid, so ``n_s <= h*w`` REGARDLESS of S — the same problem
+        size as the per-tile target clustering, farmed to the same process pool via
+        :func:`submit_linkage`. Cost drops from ``N^2`` to ``sum_s n_s^2`` (~``N^2/S``
+        at equal sizes) and peak memory becomes independent of S.
+      - **Level 2** clusters the level-1 cluster means against each other at the same
+        threshold, so one semantic mode appearing in many references becomes one
+        anchor with one pooled population.
+
+    Two properties this ordering is load-bearing for:
+
+      - **No population filter runs at level 1.** ``purify_min_population`` weighs a
+        cluster against the GLOBAL foreground count, which is what lets purification
+        discard an entire bad reference. Filtering per reference would give a mode
+        split across S references a weight of ~1/S everywhere and purify away
+        everything, falling through to the largest-cluster fallback.
+      - **Per-reference sums are kept unnormalized alongside their counts**, so a
+        merged cluster's mean is ``sum(sums)/sum(counts)`` — *exactly* the mean over
+        the underlying patches. Only the PARTITION is approximate; the centroid
+        arithmetic is exact.
+
+    Where it differs from the old pooled clustering: two near-identical patches in
+    different references can only meet at level 2, via their cluster means. Because
+    the distance between two means is <= the mean pairwise distance that average-
+    linkage would use, level 2 merges slightly more readily than pooling would —
+    the approximation loses marginal modes rather than inventing them. Well-separated
+    modes (the sunlit/shadowed roof case this design exists for) are unaffected, as
+    their means are separated by more than the threshold. A single contributing
+    reference skips level 2 entirely and reproduces the pre-change result exactly.
+
     Args:
         feat_refs_deb: (S, C, h, w) L2-normalized, positionally-debiased ref features.
         ref_masks: (S, 1, H, W) binary masks at image resolution.
         purify_min_population: minimum cluster population weight to survive (e.g. 0.05).
-        purify_distance_threshold: cosine-distance cutoff for the in-mask
-            agglomerative clustering. A cosine distance, used as-is.
+        purify_distance_threshold: cosine-distance cutoff for BOTH clustering levels.
+            A cosine distance, used as-is.
+        workers: process-pool width for the level-1 linkages (see
+            :func:`submit_linkage`). ``<= 1`` runs them serially; results are identical.
 
     Returns:
         dict with ``valid_centroids`` (M, C), ``global_mean`` (C,),
@@ -390,44 +438,104 @@ def compute_purified_reference(
         mask_flat[s * h * w:(s + 1) * h * w] = mask_s
 
     fg_idx = torch.nonzero(mask_flat, as_tuple=False).squeeze(1)  # indices into ref_flat
-    R = ref_flat[fg_idx]  # (|R|, C) the raw, noisy mask features
-    n_r = R.shape[0]
+    n_r = int(fg_idx.numel())
     if n_r == 0:  # no foreground annotated (all-negative references): empty anchors
         return {"valid_centroids": torch.zeros((0, C), device=device),
                 "global_mean": torch.zeros(C, device=device),
                 "purified_in_ref": purified_in_ref, "ref_flat": ref_flat}
 
-    if n_r == 1:
-        labels = torch.zeros(1, dtype=torch.long, device=device)
-    else:
-        labels = agglomerative_clustering(R, purify_distance_threshold)
-    K = int(labels.max().item()) + 1
+    # ── Level 1: cluster each reference's foreground independently ────────────────
+    # Condensed distances are built here (this is the only CUDA-touching half, so it
+    # must run on the thread owning the stream) and the linkages are farmed to the
+    # pool in byte-budgeted batches. Batching matters: submitting all S at once would
+    # hold every condensed array in host memory AND pickle them all to workers
+    # concurrently — up to S * 33.5 MiB at h*w = 4096.
+    seg_sums: list[torch.Tensor] = []   # unnormalized fp32 sum per level-1 cluster
+    seg_counts: list[int] = []          # member count per level-1 cluster
+    seg_rows: list[torch.Tensor] = []   # member indices into ref_flat, for purified_in_ref
+    n_refs_with_fg = 0
 
-    # Population weight per cluster; keep clusters with w_n >= purify_min_population.
-    counts = torch.bincount(labels, minlength=K).float()
-    valid = (counts / float(n_r)) >= purify_min_population
+    pending_dists: list = []
+    pending_rows: list[torch.Tensor] = []
+    pending_bytes = 0
+
+    def _drain() -> None:
+        """Resolve the batched linkages and reduce each cluster to (sum, count, rows)."""
+        nonlocal pending_dists, pending_rows, pending_bytes
+        if not pending_dists:
+            return
+        for rows_s, labels_np in zip(
+                pending_rows,
+                submit_linkage(pending_dists, purify_distance_threshold, workers).result()):
+            labels_s = torch.as_tensor(labels_np, device=device, dtype=torch.long)
+            # bf16 gather, fp32 accumulation (see compute_cluster_prototypes). Summing
+            # rather than averaging is what makes the level-2 recombination exact.
+            Rc = _cluster_cast(ref_flat[rows_s])
+            for k in range(int(labels_s.max().item()) + 1):
+                member = labels_s == k
+                cnt = int(member.sum().item())
+                if cnt == 0:
+                    continue
+                seg_sums.append(Rc[member].sum(dim=0, dtype=torch.float32))
+                seg_counts.append(cnt)
+                seg_rows.append(rows_s[member])
+            del Rc
+        pending_dists, pending_rows, pending_bytes = [], [], 0
+
+    for s in range(S):
+        lo = s * h * w
+        rows_s = torch.nonzero(mask_flat[lo:lo + h * w], as_tuple=False).squeeze(1) + lo
+        if rows_s.numel() == 0:  # background rect / negative reference
+            continue
+        n_refs_with_fg += 1
+        cond, n_s = cosine_distance_cpu(ref_flat[rows_s])
+        pending_dists.append((cond, n_s))
+        pending_rows.append(rows_s)
+        pending_bytes += 0 if cond is None else cond.nbytes
+        if pending_bytes >= _PURIFY_LINKAGE_BUDGET_BYTES:
+            _drain()
+    _drain()
+
+    sums = torch.stack(seg_sums)                                            # (G, C) fp32
+    counts = torch.tensor(seg_counts, device=device, dtype=torch.float32)   # (G,)
+    G = sums.shape[0]
+
+    # ── Level 2: merge equivalent modes across references ─────────────────────────
+    if n_refs_with_fg <= 1:
+        # The level-1 partition IS the pooled partition, so skip level 2 and reproduce
+        # the pre-change result exactly. This is the common single-tile predict_mask case.
+        group = torch.arange(G, device=device)
+    elif G == 1:
+        group = torch.zeros(1, dtype=torch.long, device=device)
+    else:
+        group = agglomerative_clustering(
+            F.normalize(sums / counts.unsqueeze(1), p=2, dim=1), purify_distance_threshold)
+    M = int(group.max().item()) + 1
+
+    g_sums = torch.zeros(M, C, device=device, dtype=torch.float32).index_add_(0, group, sums)
+    g_counts = torch.zeros(M, device=device, dtype=torch.float32).index_add_(0, group, counts)
+
+    # Population weight per merged cluster, against the GLOBAL foreground count.
+    valid = (g_counts / float(n_r)) >= purify_min_population
     if not bool(valid.any()):
         # Never return empty anchors — fall back to the single largest cluster.
-        valid = torch.zeros(K, dtype=torch.bool, device=device)
-        valid[int(torch.argmax(counts).item())] = True
+        valid = torch.zeros(M, dtype=torch.bool, device=device)
+        valid[int(torch.argmax(g_counts).item())] = True
 
-    # Anchor means: bf16 gather, fp32 accumulation (see compute_cluster_prototypes) — the
-    # anchors are matched against in fp32 by the seed stage, so they stay fp32 on the way out.
-    Rc = _cluster_cast(R)
-    centroids = []
-    purified_local = torch.zeros(n_r, dtype=torch.bool, device=device)
-    for k in range(K):
-        if not bool(valid[k]):
-            continue
-        member = labels == k
-        purified_local |= member
-        mu = Rc[member].mean(dim=0, dtype=torch.float32)
-        centroids.append(F.normalize(mu, p=2, dim=0).unsqueeze(0))
-    valid_centroids = torch.cat(centroids, dim=0)  # (M, C) fp32
-
-    purified_in_ref[fg_idx[purified_local]] = True
+    # sum/count is the exact pooled mean of the members; the anchors are matched
+    # against in fp32 by the seed stage, so they stay fp32 on the way out.
+    valid_centroids = F.normalize(
+        g_sums[valid] / g_counts[valid].unsqueeze(1), p=2, dim=1)             # (M', C) fp32
     global_mean = F.normalize(
-        Rc[purified_local].mean(dim=0, dtype=torch.float32), p=2, dim=0)  # (C,) fp32
+        g_sums[valid].sum(dim=0) / g_counts[valid].sum(), p=2, dim=0)         # (C,) fp32
+
+    keep = valid[group]  # (G,) which level-1 clusters belong to a surviving merged cluster
+    for j in torch.nonzero(keep, as_tuple=False).squeeze(1).tolist():
+        purified_in_ref[seg_rows[j]] = True
+
+    logger.debug(
+        "Purification: %d fg patches over %d reference(s) -> %d level-1 clusters -> "
+        "%d merged -> %d anchors.", n_r, n_refs_with_fg, G, M, int(valid.sum().item()))
 
     return {"valid_centroids": valid_centroids, "global_mean": global_mean,
             "purified_in_ref": purified_in_ref, "ref_flat": ref_flat}

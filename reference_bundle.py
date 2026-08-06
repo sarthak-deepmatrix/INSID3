@@ -194,6 +194,10 @@ def pack_derived(ctx: dict, params: dict) -> None:
     """
     scoring_ctx = ctx.pop("scoring_ctx")
     ctx.pop("seed_bg_bank", None)  # alias of scoring_ctx.bg_bank; stored once below
+    # Derivable from global_mean + bg_bank in one matvec, so it is recomputed by
+    # restore_derived rather than stored. Dropping it keeps the payload — and the set of
+    # keys an older reader expects — unchanged, so the bundle format does not move.
+    ctx.pop("seed_global_bg", None)
     ctx["derived"] = {
         "params": _normalize_derived_params(params),
         "centroids": scoring_ctx.centroids,
@@ -235,7 +239,7 @@ def restore_derived(ctx: dict, model) -> bool:
                     {k: f"bundle={b} run={r}" for k, (b, r) in differing.items()})
         return False
 
-    from .utils.scoring import ReferenceScoringContext
+    from .utils.scoring import ReferenceScoringContext, compute_global_bg
 
     # Guarded like the params read above: a block missing a tensor is a bundle written
     # by some other tool, and re-deriving is strictly better than dying on a KeyError
@@ -258,6 +262,10 @@ def restore_derived(ctx: dict, model) -> bool:
     ctx["global_mean"] = global_mean
     # Re-establish the alias pack_derived collapsed — one bank, two readers.
     ctx["seed_bg_bank"] = bg_bank
+    # Recomputed rather than stored: it is one matvec over two tensors the block already
+    # carries, so keeping it out of the payload leaves every existing v2 bundle valid —
+    # no BUNDLE_VERSION bump, no new DERIVED_PARAM_KEYS entry, no fleet-wide re-derive.
+    ctx["seed_global_bg"] = compute_global_bg(global_mean, bg_bank)
     return True
 
 

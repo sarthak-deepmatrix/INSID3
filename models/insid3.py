@@ -26,6 +26,7 @@ from ..utils.data import build_transform, load_image, load_mask
 from ..utils.refinement import upsample_mask
 from ..utils.candidate import (build_candidate_context, locate_candidates,
                                locate_candidates_batch, target_grid_hw)
+from ..utils.scoring import DEFAULT_CHUNK_SIZE, compute_global_bg
 from ..utils.seeds import aggregate as aggregate_clusters
 
 logger = logging.getLogger(__name__)
@@ -95,6 +96,7 @@ class INSID3(nn.Module):
         amp_downstream: bool = False,
         amp_clustering: bool = True,
         normalization: str = "sat",
+        scoring_chunk_size: int = DEFAULT_CHUNK_SIZE,
     ):
         super().__init__()
         self.encoder = encoder
@@ -114,6 +116,12 @@ class INSID3(nn.Module):
         # pool runs many tiles' linkages concurrently, hiding the clustering stall behind
         # the GPU. 0 = auto (min(batch, cpu_count)); 1 = serial.
         self._cluster_workers = cluster_workers
+        # Rows of the target scored against the background bank at a time. Pure
+        # peak-memory / throughput dial: chunking is over query rows only and every chunk
+        # scores the whole bank, so the scores are unchanged. The transient it bounds is
+        # chunk x N_bg fp32 — 716 MiB at 512 rows against a 350k-row bank, which is where
+        # a large reference set actually spends its VRAM on the target path.
+        self.scoring_chunk_size = scoring_chunk_size
         # bf16 autocast for the encoder forward only; features are recast to fp32 so
         # all downstream matching/clustering/SVD math is numerically unchanged.
         # Every amp_* knob in this package is a plain bool: bf16 is the only reduced
@@ -332,7 +340,8 @@ class INSID3(nn.Module):
                 shield_lambda=p.shield_lambda, penalty_power=p.penalty_power,
                 hybrid_alpha=p.hybrid_alpha, smooth=self.hybrid_cluster_tbs_smooth,
                 min_score=self.analyze_scores_min_score, C=C,
-                amp_bf16=self.amp_candidate, gmm_backend=self.gmm_backend)
+                amp_bf16=self.amp_candidate, gmm_backend=self.gmm_backend,
+                chunk_size=self.scoring_chunk_size)
         dists, ns, to_cluster = [None] * n_chunk, [0] * n_chunk, []
         for i in range(n_chunk):
             if cand_counts[i] == 0:
@@ -432,7 +441,8 @@ class INSID3(nn.Module):
 
         # Phase 1: purify the raw reference mask into multi-modal positive anchors.
         purif = compute_purified_reference(
-            feat_refs_deb[0], ref_masks, self.purify_min_population, self.purify_distance_threshold)
+            feat_refs_deb[0], ref_masks, self.purify_min_population, self.purify_distance_threshold,
+            workers=self._cluster_workers or (os.cpu_count() or 1))
 
         # Candidate localization — same code as the batched path, so the
         # single-tile and batched paths agree.
@@ -466,6 +476,7 @@ class INSID3(nn.Module):
             global_mean=purif.get("global_mean"),
             seed_bg_bank=seed_bg_bank,
             params=self.seed_params,
+            seed_global_bg=compute_global_bg(purif["global_mean"], seed_bg_bank),
         )
 
         return self._finalize_mask(pred_mask, tgt_image.shape[-2:])
@@ -545,7 +556,10 @@ class INSID3(nn.Module):
         ``cluster_distance_threshold`` / ``purify_*`` / ``amp_clustering``. Nothing
         here looks at a target, so it is computed once per reference set however many
         targets follow — and it is expensive, being two agglomerative clusterings on
-        the CPU (``compute_purified_reference``'s is uncapped).
+        the CPU. Neither scales with the reference count any more:
+        ``build_candidate_context``'s subsamples to ``CLUSTER_MAX_POINTS``, and
+        ``compute_purified_reference``'s is per-reference (bounded by ``h*w``) with a
+        cheap cross-reference merge on top.
 
         Which is why ``INSID3.reference_bundle`` now *serializes* the result, keyed by
         those four knobs, so the encode run pays it instead of every consumer. This
@@ -569,7 +583,8 @@ class INSID3(nn.Module):
         # whole target run, so retaining them cost S x 16 MiB for nothing. The function's
         # return contract is unchanged — an external caller still gets them.
         purif = compute_purified_reference(
-            feat_refs_deb, ref_masks, self.purify_min_population, self.purify_distance_threshold)
+            feat_refs_deb, ref_masks, self.purify_min_population, self.purify_distance_threshold,
+            workers=self._cluster_workers or (os.cpu_count() or 1))
         ctx["valid_centroids"] = purif["valid_centroids"]
         ctx["global_mean"] = purif["global_mean"]
         # Background bank for the seed-stage penalty shield. This is the SAME bank
@@ -580,6 +595,12 @@ class INSID3(nn.Module):
         # mutating (scoring.topk_similarities; seeds.py normalizes out-of-place), so
         # sharing one tensor is safe.
         ctx["seed_bg_bank"] = ctx["scoring_ctx"].bg_bank
+        # cos(mu_global, m_i) over that bank: reference-side only, so it is computed here
+        # rather than rebuilt per tile inside semantic_cluster_scores. Deliberately NOT
+        # serialized into the bundle's derived block — reference_bundle.restore_derived
+        # recomputes it from global_mean + bg_bank, which keeps every existing v2 bundle
+        # valid (no version bump, no forced re-derive) for the cost of one matvec.
+        ctx["seed_global_bg"] = compute_global_bg(ctx["global_mean"], ctx["seed_bg_bank"])
         return ctx
 
     def _candidate_mask(self, feat_tgt_deb: torch.Tensor, ctx: dict) -> torch.Tensor:
@@ -593,7 +614,7 @@ class INSID3(nn.Module):
             shield_lambda=p.shield_lambda, penalty_power=p.penalty_power,
             hybrid_alpha=p.hybrid_alpha, smooth=self.hybrid_cluster_tbs_smooth,
             min_score=self.analyze_scores_min_score, C=ctx["C"],
-            amp_bf16=self.amp_candidate)
+            amp_bf16=self.amp_candidate, chunk_size=self.scoring_chunk_size)
 
     def _aggregate_with_labels(self, feat_tgt: torch.Tensor, feat_tgt_deb: torch.Tensor,
                                tgt_hw: tuple[int, int], ctx: dict,
@@ -624,6 +645,7 @@ class INSID3(nn.Module):
             global_mean=ctx.get("global_mean"),
             seed_bg_bank=ctx.get("seed_bg_bank"),
             params=self.seed_params,
+            seed_global_bg=ctx.get("seed_global_bg"),
         )
         return self._finalize_mask(pred_mask, tgt_hw)
 

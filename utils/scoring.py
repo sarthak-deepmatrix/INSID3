@@ -60,32 +60,60 @@ def cosine_similarity_matrix(a: torch.Tensor, b: torch.Tensor,
 
 
 def chunked_cosine_similarity(a: torch.Tensor, b: torch.Tensor, chunk_size: int,
-                              eps: float = DEFAULT_EPS):
-    a_n = _l2_normalize(a, eps)
-    b_n = _l2_normalize(b, eps)
+                              eps: float = DEFAULT_EPS, *,
+                              a_normalized: bool = False, b_normalized: bool = False):
+    """Yield ``(start, end, cos(a[start:end], b))`` in row-chunks of ``a``.
+
+    ``a_normalized`` / ``b_normalized`` skip the corresponding L2 pass when the caller
+    already holds unit rows. This is a real saving, not a micro-optimization: ``b`` is
+    the background bank, so normalizing it here allocated a full ``(N_bg, C)`` fp32 copy
+    — 1.4 GiB at N_bg = 350k — on EVERY call, to recompute a constant. ``bg_bank`` is
+    normalized once in ``build_candidate_context`` precisely so this can be skipped.
+
+    Only pass these when the rows really are unit: ``ctx.centroids`` (raw per-cluster
+    means from ``agglomerative_cluster_centroids``) and ``ctx.ref_mean`` (a plain
+    ``.mean()``) are NOT normalized, and skipping their pass would change the metric
+    rather than just its cost.
+    """
+    a_n = a if a_normalized else _l2_normalize(a, eps)
+    b_n = b if b_normalized else _l2_normalize(b, eps)
     for start in range(0, a_n.shape[0], chunk_size):
         end = min(start + chunk_size, a_n.shape[0])
         yield start, end, a_n[start:end] @ b_n.T
 
 
 def max_similarity_to_bank(query: torch.Tensor, bank: torch.Tensor, chunk_size: int,
-                           eps: float = DEFAULT_EPS) -> torch.Tensor:
+                           eps: float = DEFAULT_EPS, *,
+                           query_normalized: bool = False,
+                           bank_normalized: bool = False) -> torch.Tensor:
     n = query.shape[0]
     if bank.shape[0] == 0:
         return torch.full((n,), -1.0, dtype=query.dtype, device=query.device)
     out = torch.empty(n, dtype=query.dtype, device=query.device)
-    for start, end, sim in chunked_cosine_similarity(query, bank, chunk_size, eps):
+    for start, end, sim in chunked_cosine_similarity(
+            query, bank, chunk_size, eps,
+            a_normalized=query_normalized, b_normalized=bank_normalized):
         out[start:end] = sim.max(dim=1).values
     return out
 
 
 def topk_similarities(query: torch.Tensor, bank: torch.Tensor, k: int, chunk_size: int,
-                      eps: float = DEFAULT_EPS) -> tuple[torch.Tensor, torch.Tensor]:
+                      eps: float = DEFAULT_EPS, *,
+                      query_normalized: bool = False,
+                      bank_normalized: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+    """Top-``k`` cosine matches per query row. Indices are ORIGINAL ``bank`` row ids.
+
+    Callers index shield/anchor vectors with the returned indices, so the identity of a
+    bank row must survive the chunking — it does, because chunking is over ``query``
+    rows only and every chunk scores the full bank.
+    """
     n = query.shape[0]
     k_eff = max(1, min(k, bank.shape[0]))
     idx_out = torch.empty((n, k_eff), dtype=torch.int64, device=query.device)
     sim_out = torch.empty((n, k_eff), dtype=query.dtype, device=query.device)
-    for start, end, sim in chunked_cosine_similarity(query, bank, chunk_size, eps):
+    for start, end, sim in chunked_cosine_similarity(
+            query, bank, chunk_size, eps,
+            a_normalized=query_normalized, b_normalized=bank_normalized):
         vals, idx = torch.topk(sim, k_eff, dim=1, largest=True, sorted=True)
         idx_out[start:end] = idx
         sim_out[start:end] = vals
@@ -109,7 +137,8 @@ def aggregate_shielded_penalty(gated: torch.Tensor, beta: float,
 
 def blended_positive_part(query: torch.Tensor, positive_part: torch.Tensor,
                           ref_mean: torch.Tensor, alpha: float, chunk_size: int,
-                          eps: float = DEFAULT_EPS) -> torch.Tensor:
+                          eps: float = DEFAULT_EPS, *,
+                          query_normalized: bool = False) -> torch.Tensor:
     """Geometric-mean blend ``positive^(1-alpha) * sim_global^alpha``.
 
     ``sim_global`` is each query's cosine similarity to ``ref_mean``, the SAME
@@ -119,7 +148,8 @@ def blended_positive_part(query: torch.Tensor, positive_part: torch.Tensor,
     """
     if alpha <= 0.0:
         return positive_part
-    sim_global = max_similarity_to_bank(query, ref_mean, chunk_size, eps)
+    sim_global = max_similarity_to_bank(query, ref_mean, chunk_size, eps,
+                                        query_normalized=query_normalized)
     return positive_part.clamp_min(0.0).pow(1.0 - alpha) * sim_global.clamp_min(0.0).pow(alpha)
 
 
@@ -213,15 +243,41 @@ def build_reference_scoring_context(support_features: torch.Tensor, support_mask
                                    bg_bank=bg_bank, shield_per_bg=shield_per_bg)
 
 
+def compute_global_bg(global_mean: torch.Tensor, bg_bank: torch.Tensor) -> torch.Tensor:
+    """``cos(mu_global, m_i)`` for every background patch — the seed stage's shield.
+
+    Target-independent, so it is computed once per reference set rather than per tile.
+
+    NOT interchangeable with ``ReferenceScoringContext.shield_per_bg`` despite the
+    similar role: that one shields with ``ref_mean`` (the unnormalized mean of the
+    masked support features, run through the double-normalizing
+    ``cosine_similarity_matrix``), this one with ``global_mean`` (the purification
+    anchor, already unit). Kept as the raw matmul so the values are bit-identical to
+    the per-tile expression it replaces.
+    """
+    return (global_mean.unsqueeze(0) @ bg_bank.T).squeeze(0)
+
+
 def hybrid_cluster_tbs_scores(query: torch.Tensor, ctx: ReferenceScoringContext, *,
                               beta: float, top_k: int, shield_lambda: float,
                               penalty_power: float, hybrid_alpha: float,
                               chunk_size: int = DEFAULT_CHUNK_SIZE,
                               eps: float = DEFAULT_EPS) -> torch.Tensor:
-    """Per-patch ``positive - penalty`` score. ``query`` is (N_query, C)."""
-    positive = max_similarity_to_bank(query, ctx.centroids, chunk_size, eps)
-    positive = blended_positive_part(query, positive, ctx.ref_mean, hybrid_alpha, chunk_size, eps)
+    """Per-patch ``positive - penalty`` score. ``query`` is (N_query, C).
 
-    fwd_idx, fwd_sim = topk_similarities(query, ctx.bg_bank, top_k, chunk_size, eps)
+    ``query`` is normalized ONCE here rather than inside each of the three helpers
+    below — at N_query = 32768, C = 1024 that was three 134 MiB allocations and three
+    full passes per call. ``ctx.bg_bank`` arrives pre-normalized from
+    ``build_candidate_context``; ``ctx.centroids`` and ``ctx.ref_mean`` do not, so they
+    keep their normalization pass.
+    """
+    query = _l2_normalize(query, eps)
+    positive = max_similarity_to_bank(query, ctx.centroids, chunk_size, eps,
+                                      query_normalized=True)
+    positive = blended_positive_part(query, positive, ctx.ref_mean, hybrid_alpha, chunk_size, eps,
+                                     query_normalized=True)
+
+    fwd_idx, fwd_sim = topk_similarities(query, ctx.bg_bank, top_k, chunk_size, eps,
+                                         query_normalized=True, bank_normalized=True)
     gated = (fwd_sim - shield_lambda * ctx.shield_per_bg[fwd_idx]).clamp_min(0.0)
     return positive - aggregate_shielded_penalty(gated, beta, penalty_power)

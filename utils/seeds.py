@@ -40,6 +40,8 @@ from .scoring import (
     DEFAULT_CHUNK_SIZE,
     aggregate_shielded_penalty,
     blended_positive_part,
+    compute_global_bg,
+    topk_similarities,
 )
 
 
@@ -65,7 +67,8 @@ def semantic_cluster_scores(protos_matched: torch.Tensor,
                               global_mean: torch.Tensor | None,
                               bg_bank: torch.Tensor | None,
                               *, bg_beta: float, bg_top_k: int, shield_lambda: float,
-                              penalty_power: float, hybrid_alpha: float) -> torch.Tensor:
+                              penalty_power: float, hybrid_alpha: float,
+                              global_bg: torch.Tensor | None = None) -> torch.Tensor:
     """Per-cluster resemblance to the reference class (``s_patch_k`` in §6.1) —
     the §4 candidate equation applied to cluster prototypes::
 
@@ -81,6 +84,10 @@ def semantic_cluster_scores(protos_matched: torch.Tensor,
     ``protos_matched`` is (M, C) debiased and L2-normalized. An empty ``bg_bank``
     collapses the score to the positive part; empty ``valid_centroids`` yields a
     zero positive part.
+
+    ``global_bg`` is ``cos(mu_global, m_i)`` over the bank. It depends only on the
+    reference set, so callers inside the tile loop pass the value cached alongside the
+    bank; ``None`` recomputes it here so an external caller still works.
     """
     M = protos_matched.shape[0]
     if valid_centroids is None or valid_centroids.shape[0] == 0:
@@ -95,14 +102,18 @@ def semantic_cluster_scores(protos_matched: torch.Tensor,
     if bg_bank is None or bg_bank.shape[0] == 0 or global_mean is None:
         return positive
 
-    # Pre-normalized by build_candidate_context (the bank is fixed across every tile), so
-    # there is no F.normalize here: it allocated a fresh (N_bg, C) copy on EVERY tile to
-    # recompute a constant.
-    bg = bg_bank                                               # (N_bg, C), unit rows
-    cluster_bg = protos_matched @ bg.T                         # (M, N_bg)  cos(p_k, m_i)
-    global_bg = (global_mean.unsqueeze(0) @ bg.T).squeeze(0)   # (N_bg,)    cos(mu_global, m_i)
-    k = min(bg_top_k, bg.shape[0])
-    fwd_sim, fwd_idx = cluster_bg.topk(k, dim=1)
+    # bg_bank is pre-normalized by build_candidate_context (the bank is fixed across every
+    # tile), and protos_matched arrives L2-normalized, so both normalization passes are
+    # skipped. Chunked over the M query rows rather than a single (M, N_bg) matmul: that
+    # matrix was the one unbounded allocation left on this path (140 MiB at M=100,
+    # N_bg=350k, and it grows with the reference count). Values are unchanged — chunking
+    # is over query rows only, and every chunk still scores the whole bank, so the
+    # returned indices remain original bank row ids.
+    if global_bg is None:
+        global_bg = compute_global_bg(global_mean, bg_bank)     # (N_bg,) cos(mu_global, m_i)
+    fwd_idx, fwd_sim = topk_similarities(
+        protos_matched, bg_bank, bg_top_k, DEFAULT_CHUNK_SIZE,
+        query_normalized=True, bank_normalized=True)
     gated = (fwd_sim - shield_lambda * global_bg[fwd_idx]).clamp_min(0.0)
     return positive - aggregate_shielded_penalty(gated, bg_beta, penalty_power)
 
@@ -111,7 +122,8 @@ def aggregate(candidate_mask: torch.Tensor, cluster_labels: torch.Tensor,
               cluster_protos: torch.Tensor, K: int, feat_tgt: torch.Tensor,
               h: int, w: int, *, valid_centroids: torch.Tensor | None,
               global_mean: torch.Tensor | None, seed_bg_bank: torch.Tensor | None,
-              params) -> tuple[torch.Tensor, dict | None]:
+              params, seed_global_bg: torch.Tensor | None = None,
+              ) -> tuple[torch.Tensor, dict | None]:
     """Final (h, w) boolean mask for one tile, plus a diagnostics dict.
 
     Matched clusters are those containing at least one candidate patch. Seeds are
@@ -133,7 +145,7 @@ def aggregate(candidate_mask: torch.Tensor, cluster_labels: torch.Tensor,
         protos_matched, valid_centroids, global_mean, seed_bg_bank,
         bg_beta=params.bg_beta, bg_top_k=params.bg_top_k,
         shield_lambda=params.shield_lambda, penalty_power=params.penalty_power,
-        hybrid_alpha=params.hybrid_alpha)
+        hybrid_alpha=params.hybrid_alpha, global_bg=seed_global_bg)
 
     # Seed set, then the hard confidence gate. This is the single most
     # consequential veto in the pipeline: there is no fallback past it. A tile

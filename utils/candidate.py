@@ -22,6 +22,7 @@ import torch.nn.functional as F
 from .data import downsample_mask
 from .gmm import analyze_scores, analyze_scores_torch
 from .scoring import (
+    DEFAULT_CHUNK_SIZE,
     ReferenceScoringContext,
     build_reference_scoring_context,
     hybrid_cluster_tbs_scores,
@@ -146,7 +147,8 @@ def locate_candidates_batch(feat_tgt_deb: torch.Tensor, scoring_ctx: ReferenceSc
                             *, beta: float, top_k: int, shield_lambda: float,
                             penalty_power: float, hybrid_alpha: float, smooth: bool,
                             min_score: float, C: int, amp_bf16: bool = False,
-                            gmm_backend: str = "torch") -> tuple[list, list]:
+                            gmm_backend: str = "torch",
+                            chunk_size: int = DEFAULT_CHUNK_SIZE) -> tuple[list, list]:
     """Candidate masks for a whole chunk at once -> (list of (h, w) bool, list of int).
 
     The batched twin of :func:`locate_candidates`, and the only caller that makes the
@@ -184,7 +186,7 @@ def locate_candidates_batch(feat_tgt_deb: torch.Tensor, scoring_ctx: ReferenceSc
     with _amp_context(amp_bf16, feat_tgt_deb.is_cuda):
         scores = hybrid_cluster_tbs_scores(
             query, scoring_ctx, beta=beta, top_k=top_k, shield_lambda=shield_lambda,
-            penalty_power=penalty_power, hybrid_alpha=hybrid_alpha)
+            penalty_power=penalty_power, hybrid_alpha=hybrid_alpha, chunk_size=chunk_size)
 
     selected = analyze_scores_torch(
         scores.detach().reshape(n, h * w), spatial_shape=(h, w),
@@ -201,7 +203,8 @@ def locate_candidates(feat_tgt_deb: torch.Tensor, scoring_ctx: ReferenceScoringC
                       *, beta: float, top_k: int, shield_lambda: float, penalty_power: float,
                       hybrid_alpha: float, smooth: bool, min_score: float,
                       C: int, amp_bf16: bool = False,
-                      return_count: bool = False) -> torch.Tensor:
+                      return_count: bool = False,
+                      chunk_size: int = DEFAULT_CHUNK_SIZE) -> torch.Tensor:
     """Boolean (h, w) candidate mask for one target tile.
 
     By default the scores run in **fp32 with autocast explicitly disabled** even
@@ -225,7 +228,7 @@ def locate_candidates(feat_tgt_deb: torch.Tensor, scoring_ctx: ReferenceScoringC
     with _amp_context(amp_bf16, feat_tgt_deb.is_cuda):
         scores = hybrid_cluster_tbs_scores(
             query, scoring_ctx, beta=beta, top_k=top_k, shield_lambda=shield_lambda,
-            penalty_power=penalty_power, hybrid_alpha=hybrid_alpha)
+            penalty_power=penalty_power, hybrid_alpha=hybrid_alpha, chunk_size=chunk_size)
 
     s = scores.detach().to(torch.float64).cpu().numpy().ravel()
     # spatial_shape enables the pre-GMM 3x3 median smoothing: within-mode noise is

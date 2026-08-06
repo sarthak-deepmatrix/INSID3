@@ -59,6 +59,7 @@ def build_insid3(
     amp_downstream: bool = False,
     amp_clustering: bool = True,
     normalization: str = "sat",
+    scoring_chunk_size: int = 512,
 ) -> INSID3:
     """Build a frozen INSID3 model. Keyword-only — every argument is a tunable."""
     model = INSID3(
@@ -82,6 +83,7 @@ def build_insid3(
         amp_downstream=amp_downstream,
         amp_clustering=amp_clustering,
         normalization=normalization,
+        scoring_chunk_size=scoring_chunk_size,
     )
     for param in model.parameters():
         param.requires_grad = False

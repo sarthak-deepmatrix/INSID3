@@ -82,14 +82,31 @@ were found. When a tile is unexpectedly blank, check `model.last_diagnostics`
 before anything else; its `kmeans_info["reason"]` names which branch of the final
 threshold fired.
 
-> ⚠️ **Reference count is bounded by memory, not just quality.** Purification
-> (§3) runs unconditionally in this fork and does an O(N²) cosine-distance matrix
-> over *every* masked reference patch. That is a single `X @ X.T` allocation, not
-> a leak — with dozens of full-resolution references it can exceed a GPU's total
-> memory outright. Keep the reference set bounded (roughly 5–10 tiles); upstream
-> could sidestep this by selecting a non-purifying strategy, and this fork cannot.
-> The matrix is bf16 on CUDA (`_CLUSTER_MATMUL_DTYPE`), which relaxes the bound by
-> roughly 40% of peak — it does not remove it, since the growth is still quadratic.
+> **Reference count no longer bounds memory.** Purification (§3) runs
+> unconditionally in this fork, and it used to pool every masked reference patch into
+> one O(N²) cosine-distance matrix — a single `X @ X.T` allocation that, with dozens
+> of full-resolution references, could exceed a GPU's total memory outright and
+> capped the usable reference set at roughly 5–10 tiles.
+>
+> It is now clustered **per reference, then merged across references**
+> (`compute_purified_reference`). Each reference is an `h × w` patch grid, so a
+> level-1 clustering is bounded by `h*w` (4096 at the default `image_size=1024`)
+> *regardless of how many references there are* — the same problem size as the
+> per-tile target clustering, farmed to the same process pool. Level 2 then clusters
+> the level-1 cluster means, which is small. Peak memory is independent of the
+> reference count and cost falls from `N²` to `Σ_s n_s²`, roughly `N²/S`.
+>
+> Measured on CPU with 3 synthetic modes, comparing against the old pooled code:
+> 55× faster at S=32 with identical anchors and identical purified-patch counts;
+> S=100 at the full 64×64 grid (N=204,800 foreground patches) completes in ~15 s,
+> where the pooled version would have needed an 84 GiB condensed array.
+>
+> The partition is an approximation, not a reproduction: patches in different
+> references meet only at level 2, via their cluster means, and because the distance
+> between two means is ≤ the mean pairwise distance average-linkage would use, level 2
+> merges slightly more readily than pooling. It loses marginal modes rather than
+> inventing them, and well-separated modes are unaffected. A single contributing
+> reference skips level 2 and reproduces the old result exactly.
 
 ### Clustering precision
 
@@ -129,7 +146,7 @@ candidate centroids, purification anchors and background bank.
 
 Carrying the derived half is what keeps the reference clustering a one-time cost.
 It depends on nothing about the target, but it is the priciest CPU work in the
-reference path — two agglomerative clusterings, one of them uncapped — and every
+reference path — two agglomerative clusterings — and every
 consumer used to redo it. It does depend on four knobs a target run may change
 (`cluster_distance_threshold`, `purify_distance_threshold`,
 `purify_min_population`, `amp_clustering`), so the bundle records them under
